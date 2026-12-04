@@ -7,15 +7,15 @@ use jero_core::{
 };
 
 use crate::common::{
-    bounds_err, checked_mul, find_tensor_by_aliases, infer_layer_count_from_metadata,
-    infer_paired_2d_dim, lookup_optional_bias_aliases, lookup_tensor_aliases, mismatch_err,
-    parse_st_f32, parse_st_usize, project_mat_view, require_matvec_view_aliases,
-    require_matvec_view_owned, require_tensor_1d_aliases, require_tensor_1d_owned,
-    validate_finite_slice, validate_quant_and_arch,
+    bounds_err, checked_mul, contains_any_tensor, find_tensor_by_aliases,
+    infer_layer_count_from_metadata, infer_paired_2d_dim, lookup_optional_bias_aliases,
+    lookup_tensor_aliases, mismatch_err, parse_st_f32, parse_st_usize, project_mat_seq,
+    require_matvec_view_aliases, require_matvec_view_owned, require_tensor_1d_aliases,
+    require_tensor_1d_owned, validate_finite_slice, validate_quant_and_arch,
 };
 use crate::kernels_compat::{
-    apply_rope_inplace, dequantize_token_row, gqa_causal_attention_f32, is_supported_quant,
-    rmsnorm_standard, swiglu_f32,
+    apply_rope_inplace, dequantize_token_row, gelu_inplace_f32, gqa_causal_attention_f32,
+    is_supported_quant, layernorm_f32, rmsnorm_standard, swiglu_f32,
 };
 
 const EMBED_RETURN_ALIASES: &[&str] = &[
@@ -38,11 +38,24 @@ const EMBED_TIMESTEP_ALIASES: &[&str] = &[
     "embed_timestep.weight",
     "encoder.embed_timestep.weight",
 ];
+const EMBED_LN_WEIGHT_ALIASES: &[&str] = &[
+    "dt.embed_ln.weight",
+    "encoder.embed_ln.weight",
+    "embed_ln.weight",
+];
+const EMBED_LN_BIAS_ALIASES: &[&str] =
+    &["dt.embed_ln.bias", "encoder.embed_ln.bias", "embed_ln.bias"];
 const OUTPUT_NORM_ALIASES: &[&str] = &[
     "output_norm.weight",
     "encoder.ln_f.weight",
     "ln_f.weight",
     "model.norm.weight",
+];
+const OUTPUT_NORM_BIAS_ALIASES: &[&str] = &[
+    "output_norm.bias",
+    "encoder.ln_f.bias",
+    "ln_f.bias",
+    "model.norm.bias",
 ];
 const PREDICT_ACTION_WEIGHT_ALIASES: &[&str] = &[
     "dt.predict_action.weight",
@@ -75,6 +88,27 @@ fn dt_layer_aliases(
     ]
 }
 
+fn is_gpt2_mode(weights: &dyn ModelWeights) -> bool {
+    !contains_any_tensor(weights, LAYER0_FFN_GATE_ALIASES)
+}
+
+fn apply_optional_embed_ln(
+    weights: &dyn ModelWeights,
+    token: &mut [f32],
+    hidden_dim: usize,
+    eps: f32,
+) -> Result<(), K3Error> {
+    if !contains_any_tensor(weights, EMBED_LN_WEIGHT_ALIASES) {
+        return Ok(());
+    }
+    let ln_w = require_tensor_1d_aliases(weights, EMBED_LN_WEIGHT_ALIASES, hidden_dim)?;
+    let ln_b = lookup_optional_bias_aliases(weights, EMBED_LN_BIAS_ALIASES, hidden_dim)?;
+    let mut normed = vec![0.0_f32; hidden_dim];
+    layernorm_f32(&mut normed, token, Some(&ln_w), ln_b.as_deref(), eps)?;
+    token.copy_from_slice(&normed);
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DenseAttnLayerSpec {
     hidden_dim: usize,
@@ -83,22 +117,23 @@ struct DenseAttnLayerSpec {
     head_dim: usize,
     rms_eps: f32,
     rope_theta: f32,
+    gpt2_mode: bool,
+}
+
+struct DenseAttnProjections<'a> {
+    attn_norm_w: Vec<f32>,
+    attn_norm_b: Option<Vec<f32>>,
+    q_view: jero_core::TensorView<'a>,
+    k_view: jero_core::TensorView<'a>,
+    v_view: jero_core::TensorView<'a>,
+    o_view: jero_core::TensorView<'a>,
 }
 
 fn load_attn_projections(
     spec: DenseAttnLayerSpec,
     layer: usize,
     weights: &dyn ModelWeights,
-) -> Result<
-    (
-        Vec<f32>,
-        jero_core::TensorView<'_>,
-        jero_core::TensorView<'_>,
-        jero_core::TensorView<'_>,
-        jero_core::TensorView<'_>,
-    ),
-    K3Error,
-> {
+) -> Result<DenseAttnProjections<'_>, K3Error> {
     let h = spec.hidden_dim;
     let q_dim = spec.n_heads_q * spec.head_dim;
     let kv_dim = spec.n_heads_kv * spec.head_dim;
@@ -112,6 +147,15 @@ fn load_attn_projections(
         ),
         h,
     )?;
+    let attn_norm_b_aliases =
+        dt_layer_aliases(layer, "attn_norm.bias", "input_layernorm.bias", "ln_1.bias");
+    let attn_norm_b_refs = [
+        attn_norm_b_aliases[0].as_str(),
+        attn_norm_b_aliases[1].as_str(),
+        attn_norm_b_aliases[2].as_str(),
+        attn_norm_b_aliases[3].as_str(),
+    ];
+    let attn_norm_b = lookup_optional_bias_aliases(weights, &attn_norm_b_refs, h)?;
     let q_view = require_matvec_view_owned(
         weights,
         &dt_layer_aliases(
@@ -156,7 +200,14 @@ fn load_attn_projections(
         q_dim,
         h,
     )?;
-    Ok((attn_norm_w, q_view, k_view, v_view, o_view))
+    Ok(DenseAttnProjections {
+        attn_norm_w,
+        attn_norm_b,
+        q_view,
+        k_view,
+        v_view,
+        o_view,
+    })
 }
 
 fn run_dense_attention_sublayer(
@@ -169,20 +220,41 @@ fn run_dense_attention_sublayer(
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let h = spec.hidden_dim;
-    let (attn_norm_w, q_view, k_view, v_view, o_view) =
-        load_attn_projections(spec, layer, weights)?;
+    let DenseAttnProjections {
+        attn_norm_w,
+        attn_norm_b,
+        q_view,
+        k_view,
+        v_view,
+        o_view,
+    } = load_attn_projections(spec, layer, weights)?;
     let mut norm_hidden = vec![0.0_f32; h];
-    rmsnorm_standard(&mut norm_hidden, hidden, &attn_norm_w, spec.rms_eps)?;
+    if spec.gpt2_mode {
+        layernorm_f32(
+            &mut norm_hidden,
+            hidden,
+            Some(&attn_norm_w),
+            attn_norm_b.as_deref(),
+            spec.rms_eps,
+        )?;
+    } else {
+        rmsnorm_standard(&mut norm_hidden, hidden, &attn_norm_w, spec.rms_eps)?;
+    }
 
     let q_dim = spec.n_heads_q * spec.head_dim;
     let kv_dim = spec.n_heads_kv * spec.head_dim;
-    let mut q = project_mat_view(&q_view, &norm_hidden, q_dim, None)?;
-    let mut k = project_mat_view(&k_view, &norm_hidden, kv_dim, None)?;
-    let v = project_mat_view(&v_view, &norm_hidden, kv_dim, None)?;
+    let mut q = vec![0.0_f32; q_dim];
+    let mut k = vec![0.0_f32; kv_dim];
+    let mut v = vec![0.0_f32; kv_dim];
+    project_mat_seq(&mut q, &q_view, &norm_hidden, 1, q_dim, None)?;
+    project_mat_seq(&mut k, &k_view, &norm_hidden, 1, kv_dim, None)?;
+    project_mat_seq(&mut v, &v_view, &norm_hidden, 1, kv_dim, None)?;
 
-    let eff_seq = seq_len.max(pos + 1);
-    apply_rope_inplace(&mut q, spec.head_dim, pos, eff_seq, spec.rope_theta)?;
-    apply_rope_inplace(&mut k, spec.head_dim, pos, eff_seq, spec.rope_theta)?;
+    if !spec.gpt2_mode {
+        let eff_seq = seq_len.max(pos + 1);
+        apply_rope_inplace(&mut q, spec.head_dim, pos, eff_seq, spec.rope_theta)?;
+        apply_rope_inplace(&mut k, spec.head_dim, pos, eff_seq, spec.rope_theta)?;
+    }
 
     #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
     let scale = 1.0_f32 / (spec.head_dim as f32).sqrt();
@@ -218,20 +290,75 @@ fn run_dense_attention_sublayer(
         scale,
     )?;
 
-    let proj_attn = project_mat_view(&o_view, &attn_out, h, None)?;
+    let mut proj_attn = vec![0.0_f32; h];
+    project_mat_seq(&mut proj_attn, &o_view, &attn_out, 1, h, None)?;
     for (dst, &r) in hidden.iter_mut().zip(proj_attn.iter()) {
         *dst += r;
     }
     Ok(())
 }
 
-fn run_dense_swiglu_ffn(
+fn run_dense_ffn(
     layer: usize,
     hidden_dim: usize,
     ffn_dim: usize,
+    gpt2_mode: bool,
     norm_ffn_in: &[f32],
     weights: &dyn ModelWeights,
 ) -> Result<Vec<f32>, K3Error> {
+    let up_aliases = dt_layer_aliases(
+        layer,
+        "ffn_up.weight",
+        "mlp.up_proj.weight",
+        "mlp.c_fc.weight",
+    );
+    let up_view = require_matvec_view_owned(weights, &up_aliases, hidden_dim, ffn_dim)?;
+    let down_aliases = dt_layer_aliases(
+        layer,
+        "ffn_down.weight",
+        "mlp.down_proj.weight",
+        "mlp.c_proj.weight",
+    );
+    let down_view = require_matvec_view_owned(weights, &down_aliases, ffn_dim, hidden_dim)?;
+
+    let mut down = vec![0.0_f32; hidden_dim];
+    if gpt2_mode {
+        let up_bias_aliases =
+            dt_layer_aliases(layer, "ffn_up.bias", "mlp.up_proj.bias", "mlp.c_fc.bias");
+        let up_bias_refs = [
+            up_bias_aliases[0].as_str(),
+            up_bias_aliases[1].as_str(),
+            up_bias_aliases[2].as_str(),
+            up_bias_aliases[3].as_str(),
+        ];
+        let down_bias_aliases = dt_layer_aliases(
+            layer,
+            "ffn_down.bias",
+            "mlp.down_proj.bias",
+            "mlp.c_proj.bias",
+        );
+        let down_bias_refs = [
+            down_bias_aliases[0].as_str(),
+            down_bias_aliases[1].as_str(),
+            down_bias_aliases[2].as_str(),
+            down_bias_aliases[3].as_str(),
+        ];
+        let up_b = lookup_optional_bias_aliases(weights, &up_bias_refs, ffn_dim)?;
+        let down_b = lookup_optional_bias_aliases(weights, &down_bias_refs, hidden_dim)?;
+        let mut act = vec![0.0_f32; ffn_dim];
+        project_mat_seq(&mut act, &up_view, norm_ffn_in, 1, ffn_dim, up_b.as_deref())?;
+        gelu_inplace_f32(&mut act)?;
+        project_mat_seq(
+            &mut down,
+            &down_view,
+            &act,
+            1,
+            hidden_dim,
+            down_b.as_deref(),
+        )?;
+        return Ok(down);
+    }
+
     let gate_view = require_matvec_view_owned(
         weights,
         &dt_layer_aliases(
@@ -243,34 +370,14 @@ fn run_dense_swiglu_ffn(
         hidden_dim,
         ffn_dim,
     )?;
-    let up_view = require_matvec_view_owned(
-        weights,
-        &dt_layer_aliases(
-            layer,
-            "ffn_up.weight",
-            "mlp.up_proj.weight",
-            "mlp.up_proj.weight",
-        ),
-        hidden_dim,
-        ffn_dim,
-    )?;
-    let down_view = require_matvec_view_owned(
-        weights,
-        &dt_layer_aliases(
-            layer,
-            "ffn_down.weight",
-            "mlp.down_proj.weight",
-            "mlp.down_proj.weight",
-        ),
-        ffn_dim,
-        hidden_dim,
-    )?;
-
-    let gate = project_mat_view(&gate_view, norm_ffn_in, ffn_dim, None)?;
-    let up = project_mat_view(&up_view, norm_ffn_in, ffn_dim, None)?;
+    let mut gate = vec![0.0_f32; ffn_dim];
+    let mut up = vec![0.0_f32; ffn_dim];
+    project_mat_seq(&mut gate, &gate_view, norm_ffn_in, 1, ffn_dim, None)?;
+    project_mat_seq(&mut up, &up_view, norm_ffn_in, 1, ffn_dim, None)?;
     let mut act = vec![0.0_f32; ffn_dim];
     swiglu_f32(&mut act, &gate, &up)?;
-    project_mat_view(&down_view, &act, hidden_dim, None)
+    project_mat_seq(&mut down, &down_view, &act, 1, hidden_dim, None)?;
+    Ok(down)
 }
 
 /// Causal offline-RL `DecisionTransformer` recipe operating over `(return_to_go, state, action)`
@@ -544,18 +651,24 @@ impl DecisionTransformerRecipe {
 
     fn validate_weights(&self, weights: &dyn ModelWeights) -> Result<(), K3Error> {
         let h = self.hidden_dim;
+        let gpt2_mode = is_gpt2_mode(weights);
         let _ = checked_mul("dt_q_dim", self.n_heads_q, self.head_dim)?;
         let _ = checked_mul("dt_kv_dim", self.n_heads_kv, self.head_dim)?;
         let _ = require_matvec_view_aliases(weights, EMBED_RETURN_ALIASES, 1, h)?;
         let _ = require_matvec_view_aliases(weights, EMBED_STATE_ALIASES, self.state_dim, h)?;
         let _ = require_matvec_view_aliases(weights, EMBED_ACTION_ALIASES, h, self.act_dim)?;
         let _ = require_matvec_view_aliases(weights, EMBED_TIMESTEP_ALIASES, h, self.max_ep_len)?;
+        if contains_any_tensor(weights, EMBED_LN_WEIGHT_ALIASES) {
+            let _ = require_tensor_1d_aliases(weights, EMBED_LN_WEIGHT_ALIASES, h)?;
+            let _ = lookup_optional_bias_aliases(weights, EMBED_LN_BIAS_ALIASES, h)?;
+        }
         let _ = require_tensor_1d_aliases(weights, OUTPUT_NORM_ALIASES, h)?;
+        let _ = lookup_optional_bias_aliases(weights, OUTPUT_NORM_BIAS_ALIASES, h)?;
         let _ =
             require_matvec_view_aliases(weights, PREDICT_ACTION_WEIGHT_ALIASES, h, self.act_dim)?;
         let _ = lookup_optional_bias_aliases(weights, PREDICT_ACTION_BIAS_ALIASES, self.act_dim)?;
         for layer in 0..self.num_layers {
-            self.validate_layer_weights(weights, layer, h)?;
+            self.validate_layer_weights(weights, layer, h, gpt2_mode)?;
         }
         Ok(())
     }
@@ -565,8 +678,9 @@ impl DecisionTransformerRecipe {
         weights: &dyn ModelWeights,
         layer: usize,
         h: usize,
+        gpt2_mode: bool,
     ) -> Result<(), K3Error> {
-        let _ = load_attn_projections(self.attn_spec(), layer, weights)?;
+        let _ = load_attn_projections(self.attn_spec(gpt2_mode), layer, weights)?;
         let _ = require_tensor_1d_owned(
             weights,
             &dt_layer_aliases(
@@ -577,24 +691,39 @@ impl DecisionTransformerRecipe {
             ),
             h,
         )?;
-        let _ = require_matvec_view_owned(
-            weights,
-            &dt_layer_aliases(
-                layer,
-                "ffn_gate.weight",
-                "mlp.gate_proj.weight",
-                "mlp.gate_proj.weight",
-            ),
-            h,
-            self.ffn_dim,
-        )?;
+        let ffn_norm_b_aliases = dt_layer_aliases(
+            layer,
+            "ffn_norm.bias",
+            "post_attention_layernorm.bias",
+            "ln_2.bias",
+        );
+        let ffn_norm_b_refs = [
+            ffn_norm_b_aliases[0].as_str(),
+            ffn_norm_b_aliases[1].as_str(),
+            ffn_norm_b_aliases[2].as_str(),
+            ffn_norm_b_aliases[3].as_str(),
+        ];
+        let _ = lookup_optional_bias_aliases(weights, &ffn_norm_b_refs, h)?;
+        if !gpt2_mode {
+            let _ = require_matvec_view_owned(
+                weights,
+                &dt_layer_aliases(
+                    layer,
+                    "ffn_gate.weight",
+                    "mlp.gate_proj.weight",
+                    "mlp.gate_proj.weight",
+                ),
+                h,
+                self.ffn_dim,
+            )?;
+        }
         let _ = require_matvec_view_owned(
             weights,
             &dt_layer_aliases(
                 layer,
                 "ffn_up.weight",
                 "mlp.up_proj.weight",
-                "mlp.up_proj.weight",
+                "mlp.c_fc.weight",
             ),
             h,
             self.ffn_dim,
@@ -605,7 +734,7 @@ impl DecisionTransformerRecipe {
                 layer,
                 "ffn_down.weight",
                 "mlp.down_proj.weight",
-                "mlp.down_proj.weight",
+                "mlp.c_proj.weight",
             ),
             self.ffn_dim,
             h,
@@ -618,7 +747,7 @@ impl DecisionTransformerRecipe {
         self.validate_weights(weights)
     }
 
-    const fn attn_spec(&self) -> DenseAttnLayerSpec {
+    const fn attn_spec(&self, gpt2_mode: bool) -> DenseAttnLayerSpec {
         DenseAttnLayerSpec {
             hidden_dim: self.hidden_dim,
             n_heads_q: self.n_heads_q,
@@ -626,6 +755,7 @@ impl DecisionTransformerRecipe {
             head_dim: self.head_dim,
             rms_eps: self.rms_eps,
             rope_theta: self.rope_theta,
+            gpt2_mode,
         }
     }
 
@@ -638,7 +768,8 @@ impl DecisionTransformerRecipe {
         logits: &mut [f32],
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        let spec = self.attn_spec();
+        let gpt2_mode = is_gpt2_mode(weights);
+        let spec = self.attn_spec(gpt2_mode);
         let layer_stride = kv_cache.len() / self.num_layers;
         for layer in 0..self.num_layers {
             let layer_kv = &mut kv_cache[layer * layer_stride..(layer + 1) * layer_stride];
@@ -662,16 +793,58 @@ impl DecisionTransformerRecipe {
                 self.hidden_dim,
             )?;
             let mut norm_ffn = vec![0.0_f32; self.hidden_dim];
-            rmsnorm_standard(&mut norm_ffn, &hidden, &ffn_norm_w, self.rms_eps)?;
-            let ffn_out =
-                run_dense_swiglu_ffn(layer, self.hidden_dim, self.ffn_dim, &norm_ffn, weights)?;
+            if gpt2_mode {
+                let ffn_norm_b_aliases = dt_layer_aliases(
+                    layer,
+                    "ffn_norm.bias",
+                    "post_attention_layernorm.bias",
+                    "ln_2.bias",
+                );
+                let ffn_norm_b_refs = [
+                    ffn_norm_b_aliases[0].as_str(),
+                    ffn_norm_b_aliases[1].as_str(),
+                    ffn_norm_b_aliases[2].as_str(),
+                    ffn_norm_b_aliases[3].as_str(),
+                ];
+                let ffn_norm_b =
+                    lookup_optional_bias_aliases(weights, &ffn_norm_b_refs, self.hidden_dim)?;
+                layernorm_f32(
+                    &mut norm_ffn,
+                    &hidden,
+                    Some(&ffn_norm_w),
+                    ffn_norm_b.as_deref(),
+                    self.rms_eps,
+                )?;
+            } else {
+                rmsnorm_standard(&mut norm_ffn, &hidden, &ffn_norm_w, self.rms_eps)?;
+            }
+            let ffn_out = run_dense_ffn(
+                layer,
+                self.hidden_dim,
+                self.ffn_dim,
+                gpt2_mode,
+                &norm_ffn,
+                weights,
+            )?;
             for (h_val, &r) in hidden.iter_mut().zip(ffn_out.iter()) {
                 *h_val += r;
             }
         }
         let out_norm_w = require_tensor_1d_aliases(weights, OUTPUT_NORM_ALIASES, self.hidden_dim)?;
         let mut normed = vec![0.0_f32; self.hidden_dim];
-        rmsnorm_standard(&mut normed, &hidden, &out_norm_w, self.rms_eps)?;
+        if gpt2_mode {
+            let out_norm_b =
+                lookup_optional_bias_aliases(weights, OUTPUT_NORM_BIAS_ALIASES, self.hidden_dim)?;
+            layernorm_f32(
+                &mut normed,
+                &hidden,
+                Some(&out_norm_w),
+                out_norm_b.as_deref(),
+                self.rms_eps,
+            )?;
+        } else {
+            rmsnorm_standard(&mut normed, &hidden, &out_norm_w, self.rms_eps)?;
+        }
         let head_view = require_matvec_view_aliases(
             weights,
             PREDICT_ACTION_WEIGHT_ALIASES,
@@ -680,9 +853,14 @@ impl DecisionTransformerRecipe {
         )?;
         let head_bias =
             lookup_optional_bias_aliases(weights, PREDICT_ACTION_BIAS_ALIASES, self.act_dim)?;
-        let action_logits =
-            project_mat_view(&head_view, &normed, self.act_dim, head_bias.as_deref())?;
-        logits[..self.act_dim].copy_from_slice(&action_logits);
+        project_mat_seq(
+            &mut logits[..self.act_dim],
+            &head_view,
+            &normed,
+            1,
+            self.act_dim,
+            head_bias.as_deref(),
+        )?;
         Ok(())
     }
 
@@ -780,14 +958,18 @@ impl DecisionTransformerRecipe {
             for t in 0..n_steps {
                 let row = &features[t * n_cols..(t + 1) * n_cols];
                 let ts = self.timestep_embedding(t, weights)?;
-                let mut r_emb = project_mat_view(&ret_view, &row[..1], self.hidden_dim, None)?;
-                let mut s_emb = project_mat_view(&state_view, &row[1..], self.hidden_dim, None)?;
+                let mut r_emb = vec![0.0_f32; self.hidden_dim];
+                let mut s_emb = vec![0.0_f32; self.hidden_dim];
+                project_mat_seq(&mut r_emb, &ret_view, &row[..1], 1, self.hidden_dim, None)?;
+                project_mat_seq(&mut s_emb, &state_view, &row[1..], 1, self.hidden_dim, None)?;
                 for (dst, &tv) in r_emb.iter_mut().zip(ts.iter()) {
                     *dst += tv;
                 }
                 for (dst, &tv) in s_emb.iter_mut().zip(ts.iter()) {
                     *dst += tv;
                 }
+                apply_optional_embed_ln(weights, &mut r_emb, self.hidden_dim, self.rms_eps)?;
+                apply_optional_embed_ln(weights, &mut s_emb, self.hidden_dim, self.rms_eps)?;
                 seq.push(r_emb);
                 seq.push(s_emb);
                 if let Some(&act_id) = actions.get(t) {
@@ -795,6 +977,7 @@ impl DecisionTransformerRecipe {
                     for (dst, &tv) in a_emb.iter_mut().zip(ts.iter()) {
                         *dst += tv;
                     }
+                    apply_optional_embed_ln(weights, &mut a_emb, self.hidden_dim, self.rms_eps)?;
                     seq.push(a_emb);
                 }
             }
@@ -811,6 +994,7 @@ impl DecisionTransformerRecipe {
                 for (dst, &tv) in a_emb.iter_mut().zip(ts.iter()) {
                     *dst += tv;
                 }
+                apply_optional_embed_ln(weights, &mut a_emb, self.hidden_dim, self.rms_eps)?;
                 seq.push(a_emb);
             }
         }
@@ -928,6 +1112,7 @@ impl ArchRecipe for DecisionTransformerRecipe {
         for (dst, &tv) in hidden.iter_mut().zip(ts.iter()) {
             *dst += tv;
         }
+        apply_optional_embed_ln(weights, &mut hidden, self.hidden_dim, self.rms_eps)?;
         let mut out_logits = vec![0.0_f32; self.act_dim];
         self.run_token_hidden(
             hidden,

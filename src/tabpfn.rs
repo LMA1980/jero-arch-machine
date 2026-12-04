@@ -7,9 +7,10 @@ use jero_core::{
 
 use crate::common::{
     bounds_err, checked_mul, find_tensor_by_aliases, infer_layer_count_from_metadata,
-    infer_paired_2d_dim, mismatch_err, parse_st_f32, parse_st_usize, project_mat_view,
-    require_matvec_view_aliases, require_matvec_view_owned, require_tensor_1d_aliases,
-    require_tensor_1d_owned, validate_finite_slice, validate_quant_and_arch,
+    infer_paired_2d_dim, layernorm_seq, mismatch_err, parse_st_f32, parse_st_usize,
+    project_mat_seq, require_matvec_view_aliases, require_matvec_view_owned,
+    require_tensor_1d_aliases, require_tensor_1d_owned, validate_finite_slice,
+    validate_quant_and_arch,
 };
 use crate::kernels_compat::{
     TabPfnAttentionAxis, TabPfnAttentionShape, dequantize_token_row, gelu_inplace_f32,
@@ -317,22 +318,23 @@ impl TabPfnV2Recipe {
     ) -> Result<QkvProjection, K3Error> {
         let d = self.hidden_dim;
         let total = hidden.len();
-        let mut q = Vec::with_capacity(total);
-        let mut k = Vec::with_capacity(total);
-        let mut v = Vec::with_capacity(total);
-        let mut norm_buf = vec![0.0_f32; d];
-        for cell in hidden.chunks_exact(d) {
-            layernorm_f32(
-                &mut norm_buf,
-                cell,
-                Some(norm_w),
-                Some(norm_b),
-                self.norm_eps,
-            )?;
-            q.extend_from_slice(&project_mat_view(q_view, &norm_buf, d, None)?);
-            k.extend_from_slice(&project_mat_view(k_view, &norm_buf, d, None)?);
-            v.extend_from_slice(&project_mat_view(v_view, &norm_buf, d, None)?);
-        }
+        let n_cells = total / d;
+        let mut norm_seq = vec![0.0_f32; total];
+        layernorm_seq(
+            &mut norm_seq,
+            hidden,
+            n_cells,
+            d,
+            norm_w,
+            norm_b,
+            self.norm_eps,
+        )?;
+        let mut q = vec![0.0_f32; total];
+        let mut k = vec![0.0_f32; total];
+        let mut v = vec![0.0_f32; total];
+        project_mat_seq(&mut q, q_view, &norm_seq, n_cells, d, None)?;
+        project_mat_seq(&mut k, k_view, &norm_seq, n_cells, d, None)?;
+        project_mat_seq(&mut v, v_view, &norm_seq, n_cells, d, None)?;
         Ok((q, k, v))
     }
 
@@ -345,6 +347,7 @@ impl TabPfnV2Recipe {
         hidden: &mut [f32],
     ) -> Result<(), K3Error> {
         let d = self.hidden_dim;
+        let n_cells = hidden.len() / d;
         let views = TabPfnLayerViews::load(weights, layer, d, self.ffn_dim)?;
 
         let (q_f, k_f, v_f) = self.project_cell_qkv(
@@ -365,11 +368,10 @@ impl TabPfnV2Recipe {
             TabPfnAttentionAxis::Feature,
             scale,
         )?;
-        for (dst_cell, attn_cell) in hidden.chunks_exact_mut(d).zip(feat_attn.chunks_exact(d)) {
-            let proj = project_mat_view(&views.feat.o, attn_cell, d, None)?;
-            for (dst, &r) in dst_cell.iter_mut().zip(proj.iter()) {
-                *dst += r;
-            }
+        let mut proj_buf = vec![0.0_f32; hidden.len()];
+        project_mat_seq(&mut proj_buf, &views.feat.o, &feat_attn, n_cells, d, None)?;
+        for (dst, &r) in hidden.iter_mut().zip(proj_buf.iter()) {
+            *dst += r;
         }
 
         let (q_s, k_s, v_s) = self.project_cell_qkv(
@@ -390,29 +392,41 @@ impl TabPfnV2Recipe {
             TabPfnAttentionAxis::Sample,
             scale,
         )?;
-        for (dst_cell, attn_cell) in hidden.chunks_exact_mut(d).zip(samp_attn.chunks_exact(d)) {
-            let proj = project_mat_view(&views.samp.o, attn_cell, d, None)?;
-            for (dst, &r) in dst_cell.iter_mut().zip(proj.iter()) {
-                *dst += r;
-            }
+        project_mat_seq(&mut proj_buf, &views.samp.o, &samp_attn, n_cells, d, None)?;
+        for (dst, &r) in hidden.iter_mut().zip(proj_buf.iter()) {
+            *dst += r;
         }
 
-        let mut norm_buf = vec![0.0_f32; d];
-        for cell in hidden.chunks_exact_mut(d) {
-            layernorm_f32(
-                &mut norm_buf,
-                cell,
-                Some(&views.ffn_norm_w),
-                Some(&views.ffn_norm_b),
-                self.norm_eps,
-            )?;
-            let mut mid =
-                project_mat_view(&views.fc1_view, &norm_buf, self.ffn_dim, Some(&views.fc1_b))?;
-            gelu_inplace_f32(&mut mid)?;
-            let down = project_mat_view(&views.fc2_view, &mid, d, Some(&views.fc2_b))?;
-            for (dst, &r) in cell.iter_mut().zip(down.iter()) {
-                *dst += r;
-            }
+        let mut norm_seq = vec![0.0_f32; hidden.len()];
+        layernorm_seq(
+            &mut norm_seq,
+            hidden,
+            n_cells,
+            d,
+            &views.ffn_norm_w,
+            &views.ffn_norm_b,
+            self.norm_eps,
+        )?;
+        let mut mid_seq = vec![0.0_f32; n_cells * self.ffn_dim];
+        project_mat_seq(
+            &mut mid_seq,
+            &views.fc1_view,
+            &norm_seq,
+            n_cells,
+            self.ffn_dim,
+            Some(&views.fc1_b),
+        )?;
+        gelu_inplace_f32(&mut mid_seq)?;
+        project_mat_seq(
+            &mut proj_buf,
+            &views.fc2_view,
+            &mid_seq,
+            n_cells,
+            d,
+            Some(&views.fc2_b),
+        )?;
+        for (dst, &r) in hidden.iter_mut().zip(proj_buf.iter()) {
+            *dst += r;
         }
         Ok(())
     }
@@ -580,9 +594,10 @@ impl TabPfnV2Recipe {
             reason = "num_features fits cleanly in f32"
         )]
         let inv_f = 1.0_f32 / (self.num_features as f32);
+        let n_queries = query_range.len();
+        let mut query_norm = Vec::with_capacity(n_queries * self.hidden_dim);
         let mut pooled = vec![0.0_f32; self.hidden_dim];
         let mut normed = vec![0.0_f32; self.hidden_dim];
-        let mut out_logits = Vec::with_capacity(needed_logits);
 
         for r in query_range {
             pooled.fill(0.0);
@@ -599,9 +614,17 @@ impl TabPfnV2Recipe {
                 Some(&out_norm_b),
                 self.norm_eps,
             )?;
-            let logits = project_mat_view(&cls_view, &normed, self.num_classes, Some(&cls_bias))?;
-            out_logits.extend_from_slice(&logits);
+            query_norm.extend_from_slice(&normed);
         }
+        let mut out_logits = vec![0.0_f32; needed_logits];
+        project_mat_seq(
+            &mut out_logits,
+            &cls_view,
+            &query_norm,
+            n_queries,
+            self.num_classes,
+            Some(&cls_bias),
+        )?;
 
         validate_finite_slice("tabpfn_logits", &out_logits)?;
         Ok(out_logits)

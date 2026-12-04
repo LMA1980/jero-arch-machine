@@ -6,16 +6,16 @@ use jero_core::{
 };
 
 use crate::common::{
-    bounds_err, checked_mul, find_tensor_by_aliases, infer_layer_count_from_metadata,
-    infer_paired_2d_dim, lookup_optional_bias_aliases, lookup_tensor_aliases, mismatch_err,
-    parse_st_f32, parse_st_usize, project_mat_view, require_matvec_view_aliases,
+    bounds_err, checked_mul, contains_any_tensor, find_tensor_by_aliases,
+    infer_layer_count_from_metadata, infer_paired_2d_dim, layernorm_seq,
+    lookup_optional_bias_aliases, lookup_tensor_aliases, mismatch_err, parse_st_f32,
+    parse_st_usize, project_mat_seq, project_mat_view, require_matvec_view_aliases,
     require_matvec_view_owned, require_tensor_1d_aliases, require_tensor_1d_owned,
     run_bidirectional_mha, validate_finite_slice, validate_quant_and_arch,
     validate_raw_unquantized_finite,
 };
 use crate::kernels_compat::{
-    dequantize_token_row, gelu_inplace_f32, is_supported_quant, layernorm_f32,
-    tokenize_continuous_features_f32,
+    dequantize_token_row, gelu_inplace_f32, is_supported_quant, tokenize_continuous_features_f32,
 };
 
 const CLS_TOKEN_ALIASES: &[&str] = &[
@@ -367,16 +367,17 @@ impl FtTransformerRecipe {
         let _ = self.load_shared_tensors(weights)?;
         let d = self.d_token;
         for layer in 0..self.num_layers {
-            let _ = require_tensor_1d_owned(
-                weights,
-                &ft_layer_aliases(layer, "attn_norm.weight", "attention_normalization.weight"),
-                d,
-            )?;
-            let _ = require_tensor_1d_owned(
-                weights,
-                &ft_layer_aliases(layer, "attn_norm.bias", "attention_normalization.bias"),
-                d,
-            )?;
+            let norm_w_aliases =
+                ft_layer_aliases(layer, "attn_norm.weight", "attention_normalization.weight");
+            let norm_w_refs = [norm_w_aliases[0].as_str(), norm_w_aliases[1].as_str()];
+            if layer > 0 || contains_any_tensor(weights, &norm_w_refs) {
+                let _ = require_tensor_1d_owned(weights, &norm_w_aliases, d)?;
+                let _ = require_tensor_1d_owned(
+                    weights,
+                    &ft_layer_aliases(layer, "attn_norm.bias", "attention_normalization.bias"),
+                    d,
+                )?;
+            }
             let _ = require_matvec_view_owned(
                 weights,
                 &ft_layer_aliases(layer, "attn_q.weight", "attention.W_q.weight"),
@@ -631,16 +632,21 @@ impl FtTransformerRecipe {
         hidden: &mut [f32],
     ) -> Result<(), K3Error> {
         let d = self.d_token;
-        let attn_norm_w = require_tensor_1d_owned(
-            weights,
-            &ft_layer_aliases(layer, "attn_norm.weight", "attention_normalization.weight"),
-            d,
-        )?;
-        let attn_norm_b = require_tensor_1d_owned(
-            weights,
-            &ft_layer_aliases(layer, "attn_norm.bias", "attention_normalization.bias"),
-            d,
-        )?;
+        let norm_w_aliases =
+            ft_layer_aliases(layer, "attn_norm.weight", "attention_normalization.weight");
+        let norm_w_refs = [norm_w_aliases[0].as_str(), norm_w_aliases[1].as_str()];
+        let attn_norm = if layer > 0 || contains_any_tensor(weights, &norm_w_refs) {
+            Some((
+                require_tensor_1d_owned(weights, &norm_w_aliases, d)?,
+                require_tensor_1d_owned(
+                    weights,
+                    &ft_layer_aliases(layer, "attn_norm.bias", "attention_normalization.bias"),
+                    d,
+                )?,
+            ))
+        } else {
+            None
+        };
         let q_view = require_matvec_view_owned(
             weights,
             &ft_layer_aliases(layer, "attn_q.weight", "attention.W_q.weight"),
@@ -666,32 +672,36 @@ impl FtTransformerRecipe {
             d,
         )?;
 
-        let mut q_seq = Vec::with_capacity(seq_len * d);
-        let mut k_seq = Vec::with_capacity(seq_len * d);
-        let mut v_seq = Vec::with_capacity(seq_len * d);
-        let mut norm_buf = vec![0.0_f32; d];
-        for tok in hidden.chunks_exact(d) {
-            layernorm_f32(
-                &mut norm_buf,
-                tok,
-                Some(&attn_norm_w),
-                Some(&attn_norm_b),
+        let total = seq_len * d;
+        let norm_storage = if let Some((norm_w, norm_b)) = &attn_norm {
+            let mut normed = vec![0.0_f32; total];
+            layernorm_seq(
+                &mut normed,
+                hidden,
+                seq_len,
+                d,
+                norm_w,
+                norm_b,
                 self.norm_eps,
             )?;
-            q_seq.extend_from_slice(&project_mat_view(&q_view, &norm_buf, d, None)?);
-            k_seq.extend_from_slice(&project_mat_view(&k_view, &norm_buf, d, None)?);
-            v_seq.extend_from_slice(&project_mat_view(&v_view, &norm_buf, d, None)?);
-        }
+            Some(normed)
+        } else {
+            None
+        };
+        let qkv_in = norm_storage.as_deref().unwrap_or(hidden);
+
+        let mut q_seq = vec![0.0_f32; total];
+        let mut k_seq = vec![0.0_f32; total];
+        let mut v_seq = vec![0.0_f32; total];
+        project_mat_seq(&mut q_seq, &q_view, qkv_in, seq_len, d, None)?;
+        project_mat_seq(&mut k_seq, &k_view, qkv_in, seq_len, d, None)?;
+        project_mat_seq(&mut v_seq, &v_view, qkv_in, seq_len, d, None)?;
 
         let mha = run_bidirectional_mha(&q_seq, &k_seq, &v_seq, seq_len, self.n_heads, head_dim)?;
-        for (t_idx, tok_out) in mha.chunks_exact(d).enumerate() {
-            let proj = project_mat_view(&o_view, tok_out, d, None)?;
-            for (dst, &r) in hidden[t_idx * d..(t_idx + 1) * d]
-                .iter_mut()
-                .zip(proj.iter())
-            {
-                *dst += r;
-            }
+        let mut proj_seq = vec![0.0_f32; total];
+        project_mat_seq(&mut proj_seq, &o_view, &mha, seq_len, d, None)?;
+        for (dst, &r) in hidden.iter_mut().zip(proj_seq.iter()) {
+            *dst += r;
         }
         Ok(())
     }
@@ -703,6 +713,7 @@ impl FtTransformerRecipe {
         hidden: &mut [f32],
     ) -> Result<(), K3Error> {
         let d = self.d_token;
+        let seq_len = hidden.len() / d;
         let ffn_norm_w = require_tensor_1d_owned(
             weights,
             &ft_layer_aliases(layer, "ffn_norm.weight", "ffn_normalization.weight"),
@@ -736,21 +747,30 @@ impl FtTransformerRecipe {
             d,
         )?;
 
-        let mut norm_buf = vec![0.0_f32; d];
-        for tok in hidden.chunks_exact_mut(d) {
-            layernorm_f32(
-                &mut norm_buf,
-                tok,
-                Some(&ffn_norm_w),
-                Some(&ffn_norm_b),
-                self.norm_eps,
-            )?;
-            let mut mid = project_mat_view(&fc1_view, &norm_buf, self.ffn_dim, Some(&fc1_b))?;
-            gelu_inplace_f32(&mut mid)?;
-            let down = project_mat_view(&fc2_view, &mid, d, Some(&fc2_b))?;
-            for (dst, &r) in tok.iter_mut().zip(down.iter()) {
-                *dst += r;
-            }
+        let mut norm_seq = vec![0.0_f32; hidden.len()];
+        layernorm_seq(
+            &mut norm_seq,
+            hidden,
+            seq_len,
+            d,
+            &ffn_norm_w,
+            &ffn_norm_b,
+            self.norm_eps,
+        )?;
+        let mut mid_seq = vec![0.0_f32; seq_len * self.ffn_dim];
+        project_mat_seq(
+            &mut mid_seq,
+            &fc1_view,
+            &norm_seq,
+            seq_len,
+            self.ffn_dim,
+            Some(&fc1_b),
+        )?;
+        gelu_inplace_f32(&mut mid_seq)?;
+        let mut down_seq = vec![0.0_f32; hidden.len()];
+        project_mat_seq(&mut down_seq, &fc2_view, &mid_seq, seq_len, d, Some(&fc2_b))?;
+        for (dst, &r) in hidden.iter_mut().zip(down_seq.iter()) {
+            *dst += r;
         }
         Ok(())
     }
@@ -877,11 +897,13 @@ impl ArchRecipe for FtTransformerRecipe {
                 self.run_encoder_layer(weights, layer, seq_len, head_dim, &mut hidden)?;
             }
             let mut cls_normed = vec![0.0_f32; self.d_token];
-            layernorm_f32(
+            layernorm_seq(
                 &mut cls_normed,
                 &hidden[..self.d_token],
-                Some(&shared.out_norm_w),
-                Some(&shared.out_norm_b),
+                1,
+                self.d_token,
+                &shared.out_norm_w,
+                &shared.out_norm_b,
                 self.norm_eps,
             )?;
             let row_logits = project_mat_view(
