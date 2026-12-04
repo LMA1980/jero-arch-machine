@@ -5,7 +5,9 @@ use jero_core::{
     TensorView,
 };
 
-use crate::kernels_compat::{dequantize_token_row, matvec_any};
+use crate::kernels_compat::{
+    dequantize_token_row, dot_product_f32, layernorm_f32, matmul_any, matvec_any,
+};
 
 pub(crate) fn bounds_err(
     tensor_name: &str,
@@ -361,8 +363,91 @@ pub(crate) fn project_mat_view(
     Ok(out)
 }
 
+/// Executes batched linear projection `out[seq_len, out_dim] = inputs[seq_len, in_dim] * W^T (+ bias)`
+/// into a caller-owned slice using parallel batched `GEMM` without per-token heap allocations.
+pub(crate) fn project_mat_seq(
+    out: &mut [f32],
+    view: &TensorView<'_>,
+    inputs: &[f32],
+    seq_len: usize,
+    out_dim: usize,
+    bias: Option<&[f32]>,
+) -> Result<(), K3Error> {
+    matmul_any(out, view, inputs, seq_len)?;
+    if let Some(b) = bias {
+        if b.len() != out_dim {
+            return Err(bounds_err(
+                view.name(),
+                out_dim,
+                b.len(),
+                format!(
+                    "bias length {} does not match projection out_dim {out_dim}",
+                    b.len()
+                ),
+            ));
+        }
+        #[cfg(not(miri))]
+        if seq_len >= 8 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            out.par_chunks_exact_mut(out_dim).for_each(|row| {
+                for (dst, &bv) in row.iter_mut().zip(b.iter()) {
+                    *dst += bv;
+                }
+            });
+        } else {
+            for row in out.chunks_exact_mut(out_dim) {
+                for (dst, &bv) in row.iter_mut().zip(b.iter()) {
+                    *dst += bv;
+                }
+            }
+        }
+        #[cfg(miri)]
+        for row in out.chunks_exact_mut(out_dim) {
+            for (dst, &bv) in row.iter_mut().zip(b.iter()) {
+                *dst += bv;
+            }
+        }
+    }
+    validate_finite_slice(view.name(), out)?;
+    Ok(())
+}
+
+/// Applies `LayerNorm` across `[seq_len, dim]` rows into `out`, parallelizing with `rayon` on host/K3.
+#[cfg_attr(miri, allow(unused_variables))]
+pub(crate) fn layernorm_seq(
+    out: &mut [f32],
+    inputs: &[f32],
+    seq_len: usize,
+    dim: usize,
+    weight: &[f32],
+    bias: &[f32],
+    eps: f32,
+) -> Result<(), K3Error> {
+    let expected = checked_mul("layernorm_seq", seq_len, dim)?;
+    if out.len() != expected || inputs.len() != expected {
+        return Err(bounds_err(
+            "layernorm_seq",
+            expected,
+            out.len(),
+            "batched layernorm buffer length mismatch".to_owned(),
+        ));
+    }
+    #[cfg(not(miri))]
+    if seq_len >= 4 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        return out
+            .par_chunks_exact_mut(dim)
+            .zip(inputs.par_chunks_exact(dim))
+            .try_for_each(|(dst, src)| layernorm_f32(dst, src, Some(weight), Some(bias), eps));
+    }
+    for (dst, src) in out.chunks_exact_mut(dim).zip(inputs.chunks_exact(dim)) {
+        layernorm_f32(dst, src, Some(weight), Some(bias), eps)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+    dot_product_f32(a, b)
 }
 
 pub(crate) fn softmax_inplace(scores: &mut [f32]) -> Result<(), K3Error> {
@@ -392,6 +477,43 @@ pub(crate) fn softmax_inplace(scores: &mut [f32]) -> Result<(), K3Error> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MhaShape {
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    scale: f32,
+}
+
+fn mha_query_row(
+    q_row: &[f32],
+    k_seq: &[f32],
+    v_seq: &[f32],
+    out_row: &mut [f32],
+    scores: &mut [f32],
+    shape: MhaShape,
+) -> Result<(), K3Error> {
+    let d_model = shape.n_heads * shape.head_dim;
+    for h in 0..shape.n_heads {
+        let q_head = &q_row[h * shape.head_dim..(h + 1) * shape.head_dim];
+        for (k_pos, score_slot) in scores.iter_mut().enumerate() {
+            let k_head = &k_seq
+                [k_pos * d_model + h * shape.head_dim..k_pos * d_model + (h + 1) * shape.head_dim];
+            *score_slot = dot_slice(q_head, k_head) * shape.scale;
+        }
+        softmax_inplace(&mut scores[..shape.seq_len])?;
+        let out_head = &mut out_row[h * shape.head_dim..(h + 1) * shape.head_dim];
+        for (k_pos, &weight) in scores.iter().enumerate() {
+            let v_head = &v_seq
+                [k_pos * d_model + h * shape.head_dim..k_pos * d_model + (h + 1) * shape.head_dim];
+            for (dst, &vv) in out_head.iter_mut().zip(v_head.iter()) {
+                *dst += weight * vv;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run_bidirectional_mha(
     q_seq: &[f32],
     k_seq: &[f32],
@@ -403,30 +525,32 @@ pub(crate) fn run_bidirectional_mha(
     let d_model = checked_mul("mha_d_model", n_heads, head_dim)?;
     #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
     let scale = 1.0_f32 / (head_dim as f32).sqrt();
+    let shape = MhaShape {
+        seq_len,
+        n_heads,
+        head_dim,
+        scale,
+    };
     let mut out = vec![0.0_f32; seq_len * d_model];
-    let mut scores = vec![0.0_f32; seq_len];
+    #[cfg(not(miri))]
+    if seq_len >= 4 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        out.par_chunks_exact_mut(d_model)
+            .zip(q_seq.par_chunks_exact(d_model))
+            .try_for_each_init(
+                || vec![0.0_f32; seq_len],
+                |scores, (out_row, q_row)| {
+                    mha_query_row(q_row, k_seq, v_seq, out_row, scores, shape)
+                },
+            )?;
+        return Ok(out);
+    }
 
+    let mut scores = vec![0.0_f32; seq_len];
     for q_pos in 0..seq_len {
         let q_row = &q_seq[q_pos * d_model..(q_pos + 1) * d_model];
         let out_row = &mut out[q_pos * d_model..(q_pos + 1) * d_model];
-        for h in 0..n_heads {
-            let q_head = &q_row[h * head_dim..(h + 1) * head_dim];
-            for k_pos in 0..seq_len {
-                let k_head =
-                    &k_seq[k_pos * d_model + h * head_dim..k_pos * d_model + (h + 1) * head_dim];
-                scores[k_pos] = dot_slice(q_head, k_head) * scale;
-            }
-            softmax_inplace(&mut scores)?;
-            let out_head = &mut out_row[h * head_dim..(h + 1) * head_dim];
-            for k_pos in 0..seq_len {
-                let weight = scores[k_pos];
-                let v_head =
-                    &v_seq[k_pos * d_model + h * head_dim..k_pos * d_model + (h + 1) * head_dim];
-                for (dst, &vv) in out_head.iter_mut().zip(v_head.iter()) {
-                    *dst += weight * vv;
-                }
-            }
-        }
+        mha_query_row(q_row, k_seq, v_seq, out_row, &mut scores, shape)?;
     }
     Ok(out)
 }

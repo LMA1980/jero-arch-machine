@@ -8,7 +8,7 @@ use jero_core::{
 use crate::common::{
     bounds_err, checked_mul, contains_any_tensor, find_tensor_by_aliases,
     infer_layer_count_from_metadata, infer_paired_2d_dim, lookup_optional_bias_aliases,
-    mismatch_err, parse_st_f32, parse_st_usize, project_mat_view, require_matvec_view_aliases,
+    mismatch_err, parse_st_f32, parse_st_usize, project_mat_seq, require_matvec_view_aliases,
     require_tensor_1d_aliases, require_tensor_1d_owned, require_tensor_2d_owned,
     validate_finite_slice, validate_quant_and_arch,
 };
@@ -403,20 +403,25 @@ impl TtmRecipe {
             FORECAST_HEAD_BIAS_ALIASES,
             self.forecast_length,
         )?;
-        let mut chan_col = vec![0.0_f32; n_patches];
+        let mut chan_in = vec![0.0_f32; self.num_channels * n_patches];
+        for p in 0..n_patches {
+            for c in 0..self.num_channels {
+                chan_in[c * n_patches + p] = state[p * self.num_channels + c];
+            }
+        }
+        let mut chan_out = vec![0.0_f32; self.num_channels * self.forecast_length];
+        project_mat_seq(
+            &mut chan_out,
+            &head_view,
+            &chan_in,
+            self.num_channels,
+            self.forecast_length,
+            head_bias.as_deref(),
+        )?;
         let mut forecast = vec![0.0_f32; out_elems];
         for c in 0..self.num_channels {
-            for p in 0..n_patches {
-                chan_col[p] = state[p * self.num_channels + c];
-            }
-            let chan_out = project_mat_view(
-                &head_view,
-                &chan_col,
-                self.forecast_length,
-                head_bias.as_deref(),
-            )?;
-            for (h, &val) in chan_out.iter().enumerate() {
-                forecast[h * self.num_channels + c] = val;
+            for h in 0..self.forecast_length {
+                forecast[h * self.num_channels + c] = chan_out[c * self.forecast_length + h];
             }
         }
         Ok(forecast)

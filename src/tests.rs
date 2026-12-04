@@ -570,37 +570,55 @@ fn dt_layer0_tensors(
     let kv_dim = recipe.n_heads_kv * recipe.head_dim;
     vec![
         ("blk.0.attn_norm.weight", vec![h], vec![1.0; h]),
-        ("blk.0.attn_q.weight", vec![h, q_dim], vec![0.08; h * q_dim]),
+        (
+            "blk.0.attn_q.weight",
+            vec![h, q_dim],
+            (0..h * q_dim)
+                .map(|i| 0.05 + ((i % 7) as f32 - 3.0) * 0.015)
+                .collect(),
+        ),
         (
             "blk.0.attn_k.weight",
             vec![h, kv_dim],
-            vec![0.07; h * kv_dim],
+            (0..h * kv_dim)
+                .map(|i| 0.04 + ((i % 5) as f32 - 2.0) * 0.015)
+                .collect(),
         ),
         (
             "blk.0.attn_v.weight",
             vec![h, kv_dim],
-            vec![0.09; h * kv_dim],
+            (0..h * kv_dim)
+                .map(|i| 0.06 + (((i * 3) % 11) as f32 - 5.0) * 0.018)
+                .collect(),
         ),
         (
             "blk.0.attn_output.weight",
             vec![q_dim, h],
-            vec![0.06; q_dim * h],
+            (0..q_dim * h)
+                .map(|i| 0.04 + (((i * 5) % 9) as f32 - 4.0) * 0.015)
+                .collect(),
         ),
         ("blk.0.ffn_norm.weight", vec![h], vec![1.0; h]),
         (
             "blk.0.ffn_gate.weight",
             vec![h, recipe.ffn_dim],
-            vec![0.05; h * recipe.ffn_dim],
+            (0..h * recipe.ffn_dim)
+                .map(|i| 0.04 + ((i % 7) as f32 - 2.0) * 0.012)
+                .collect(),
         ),
         (
             "blk.0.ffn_up.weight",
             vec![h, recipe.ffn_dim],
-            vec![0.05; h * recipe.ffn_dim],
+            (0..h * recipe.ffn_dim)
+                .map(|i| 0.04 + ((i % 9) as f32 - 3.0) * 0.012)
+                .collect(),
         ),
         (
             "blk.0.ffn_down.weight",
             vec![recipe.ffn_dim, h],
-            vec![0.04; recipe.ffn_dim * h],
+            (0..recipe.ffn_dim * h)
+                .map(|i| 0.03 + ((i % 7) as f32 - 2.0) * 0.012)
+                .collect(),
         ),
     ]
 }
@@ -1662,4 +1680,254 @@ fn test_safetensors_f16_and_bf16_non_finite_rejected_fail_closed() {
         .expect("valid F16 SafeTensors projector succeeds");
     assert!((out[0] - 5.0).abs() < 1e-4);
     assert!((out[1] - 5.0).abs() < 1e-4);
+}
+
+fn encode_f16_le_bytes(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 2);
+    for &v in values {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = i32::try_from((bits >> 23) & 0xff).unwrap() - 127 + 15;
+        let frac = (bits >> 13) & 0x03ff;
+        let h = if bits.trailing_zeros() >= 31 {
+            sign
+        } else {
+            sign | (u16::try_from(exp).unwrap() << 10) | (frac as u16)
+        };
+        out.extend_from_slice(&h.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn test_wave2_ft_transformer_skips_layer0_attn_norm_when_absent() {
+    let recipe = FtTransformerRecipe {
+        num_continuous: 3,
+        num_categorical: 0,
+        d_token: 8,
+        num_layers: 1,
+        n_heads: 2,
+        ffn_dim: 16,
+        out_dim: 2,
+        norm_eps: 1e-5,
+    };
+    let filtered: Vec<(&'static str, Vec<usize>, Vec<f32>)> = make_ft_tensors(&recipe, 0)
+        .into_iter()
+        .filter(|(n, _, _)| *n != "blk.0.attn_norm.weight" && *n != "blk.0.attn_norm.bias")
+        .collect();
+    let refs: Vec<(&str, &[usize], Vec<f32>)> = filtered
+        .iter()
+        .map(|(n, s, v)| (*n, s.as_slice(), v.clone()))
+        .collect();
+    let kvs = [
+        ("ft-transformer.block_count", GgufValue::Uint32(1)),
+        (
+            "ft-transformer.embedding_length",
+            GgufValue::Uint32(recipe.d_token as u32),
+        ),
+        (
+            "ft-transformer.attention.head_count",
+            GgufValue::Uint32(recipe.n_heads as u32),
+        ),
+        (
+            "ft-transformer.feed_forward_length",
+            GgufValue::Uint32(recipe.ffn_dim as u32),
+        ),
+        (
+            "ft-transformer.num_continuous",
+            GgufValue::Uint32(recipe.num_continuous as u32),
+        ),
+        (
+            "ft-transformer.num_categorical",
+            GgufValue::Uint32(recipe.num_categorical as u32),
+        ),
+        (
+            "ft-transformer.out_dim",
+            GgufValue::Uint32(recipe.out_dim as u32),
+        ),
+    ];
+    let bytes = build_gguf_f32("ft-transformer", &kvs, &refs);
+    let gguf = GgufFile::parse(&bytes).unwrap();
+    let mut logits = [0.0_f32; 2];
+    let mut kv = [];
+    let row = [1.2_f32, -0.4, 0.8];
+    let mut ctx =
+        ExecutionContext::new_feature_input(&row, 1, 3, 64, &mut logits, &mut kv).unwrap();
+    recipe
+        .forward_classify(&mut ctx, &gguf)
+        .expect("FT-Transformer first_prenormalization=False skips layer 0 attn_norm");
+    assert!(logits.iter().all(|v| v.is_finite()));
+    assert_ne!(logits[0], logits[1]);
+}
+
+#[test]
+fn test_wave2_decision_transformer_gpt2_mode_with_embed_ln() {
+    let recipe = DecisionTransformerRecipe {
+        state_dim: 3,
+        act_dim: 4,
+        hidden_dim: 8,
+        num_layers: 1,
+        n_heads_q: 2,
+        n_heads_kv: 2,
+        head_dim: 4,
+        ffn_dim: 16,
+        max_ep_len: 16,
+        rms_eps: 1e-5,
+        rope_theta: 10_000.0,
+    };
+    let h = recipe.hidden_dim;
+    let q_dim = recipe.n_heads_q * recipe.head_dim;
+    let mut st_tensors: Vec<(&'static str, Vec<usize>, Vec<f32>)> =
+        dt_embedding_and_head_tensors(&recipe)
+            .into_iter()
+            .filter(|(n, _, _)| *n != "output_norm.weight")
+            .map(|(n, s, v)| (dt_hf_alias_name(n), to_hf_2d_shape(&s), v))
+            .collect();
+    st_tensors.extend([
+        ("encoder.embed_ln.weight", vec![h], vec![1.0; h]),
+        ("encoder.embed_ln.bias", vec![h], vec![0.0; h]),
+        ("encoder.ln_f.weight", vec![h], vec![1.0; h]),
+        ("encoder.ln_f.bias", vec![h], vec![0.0; h]),
+        ("encoder.h.0.ln_1.weight", vec![h], vec![1.0; h]),
+        ("encoder.h.0.ln_1.bias", vec![h], vec![0.0; h]),
+        (
+            "encoder.h.0.attn.q_proj.weight",
+            vec![q_dim, h],
+            vec![0.08; h * q_dim],
+        ),
+        (
+            "encoder.h.0.attn.k_proj.weight",
+            vec![q_dim, h],
+            vec![0.07; h * q_dim],
+        ),
+        (
+            "encoder.h.0.attn.v_proj.weight",
+            vec![q_dim, h],
+            vec![0.09; h * q_dim],
+        ),
+        (
+            "encoder.h.0.attn.out_proj.weight",
+            vec![h, q_dim],
+            vec![0.06; q_dim * h],
+        ),
+        ("encoder.h.0.ln_2.weight", vec![h], vec![1.0; h]),
+        ("encoder.h.0.ln_2.bias", vec![h], vec![0.0; h]),
+        (
+            "encoder.h.0.mlp.c_fc.weight",
+            vec![recipe.ffn_dim, h],
+            vec![0.05; h * recipe.ffn_dim],
+        ),
+        (
+            "encoder.h.0.mlp.c_fc.bias",
+            vec![recipe.ffn_dim],
+            vec![0.01; recipe.ffn_dim],
+        ),
+        (
+            "encoder.h.0.mlp.c_proj.weight",
+            vec![h, recipe.ffn_dim],
+            vec![0.04; recipe.ffn_dim * h],
+        ),
+        ("encoder.h.0.mlp.c_proj.bias", vec![h], vec![0.0; h]),
+    ]);
+    let st_refs: Vec<(&str, &[usize], Vec<f32>)> = st_tensors
+        .iter()
+        .map(|(n, s, v)| (*n, s.as_slice(), v.clone()))
+        .collect();
+    let st_bytes = build_safetensors_f32(
+        &[
+            ("general.architecture", "decision-transformer"),
+            ("n_head", "2"),
+            ("num_key_value_heads", "2"),
+            ("layer_norm_epsilon", "1e-5"),
+        ],
+        &st_refs,
+    );
+    let st = SafeTensorsFile::from_bytes(&st_bytes).unwrap();
+    let meta = st.metadata();
+    recipe.validate_model(meta, &st).unwrap();
+
+    let traj = [10.0_f32, 0.1, 0.2, 0.3, 8.0, 0.4, 0.5, 0.6];
+    let mut logits = [0.0_f32; 4];
+    let mut kv = vec![0.0_f32; 64 * 2 * 8 * 2];
+    let mut ctx = ExecutionContext::new(&[1_u32], 64, &mut logits, &mut kv)
+        .unwrap()
+        .with_feature_input(&traj, 2, 4)
+        .unwrap();
+    recipe.prefill_step(&mut ctx, &st).unwrap();
+    assert_eq!(ctx.position(), 5);
+    assert!(ctx.logits().iter().all(|v| v.is_finite()));
+
+    ctx.prepare_decode(2).unwrap();
+    recipe.decode_step(&mut ctx, &st).unwrap();
+    assert_eq!(ctx.position(), 6);
+    assert!(logits.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn test_wave2_tabpfn_batched_f16_parity() {
+    let recipe = TabPfnV2Recipe {
+        num_features: 3,
+        hidden_dim: 8,
+        num_layers: 1,
+        n_heads: 2,
+        ffn_dim: 16,
+        num_classes: 2,
+        norm_eps: 1e-5,
+    };
+    let f32_bytes = build_tabpfn_gguf(&recipe);
+    let f32_gguf = GgufFile::parse(&f32_bytes).unwrap();
+
+    let st_tensors: Vec<(&'static str, Vec<usize>, Vec<f32>)> = make_tabpfn_tensors(&recipe)
+        .into_iter()
+        .map(|(n, s, v)| (tabpfn_hf_alias_name(n), to_hf_2d_shape(&s), v))
+        .collect();
+    let raw_storage: Vec<(&'static str, QuantType, Vec<usize>, Vec<u8>)> = st_tensors
+        .iter()
+        .map(|(n, s, v)| {
+            if s.len() == 2 {
+                (*n, QuantType::F16, s.clone(), encode_f16_le_bytes(v))
+            } else {
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                (*n, QuantType::F32, s.clone(), bytes)
+            }
+        })
+        .collect();
+    let raw_refs: Vec<(&str, QuantType, &[usize], &[u8])> = raw_storage
+        .iter()
+        .map(|(n, q, s, b)| (*n, *q, s.as_slice(), b.as_slice()))
+        .collect();
+    let st_f16_bytes = create_synthetic_safetensors(
+        &[
+            ("general.architecture", "tabpfn-v2"),
+            ("nhead", "2"),
+            ("num_features", "3"),
+        ],
+        &raw_refs,
+    );
+    let st_f16 = SafeTensorsFile::from_bytes(&st_f16_bytes).unwrap();
+
+    let rows = [
+        0.1_f32, 0.2, 0.3, // ctx 0
+        0.9, 0.8, 0.7, // ctx 1
+        0.25, 0.35, 0.45, // query 0
+        0.75, 0.65, 0.55, // query 1
+    ];
+    let mut logits_f32 = [0.0_f32; 4];
+    let mut logits_f16 = [0.0_f32; 4];
+    let mut kv = [];
+    let mut ctx_f32 = ExecutionContext::new(&[0_u32, 1], 64, &mut logits_f32, &mut kv)
+        .unwrap()
+        .with_feature_input(&rows, 4, 3)
+        .unwrap();
+    recipe.forward_classify(&mut ctx_f32, &f32_gguf).unwrap();
+
+    let mut ctx_f16 = ExecutionContext::new(&[0_u32, 1], 64, &mut logits_f16, &mut kv)
+        .unwrap()
+        .with_feature_input(&rows, 4, 3)
+        .unwrap();
+    recipe.forward_classify(&mut ctx_f16, &st_f16).unwrap();
+
+    for (a, b) in logits_f32.iter().zip(logits_f16.iter()) {
+        assert!((a - b).abs() < 2e-2, "f32={a} f16={b}");
+    }
 }

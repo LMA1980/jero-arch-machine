@@ -5,11 +5,12 @@ use jero_core::{K3Error, QuantType, TensorView};
 #[cfg(feature = "with-kernels")]
 pub(crate) use jero_kernels_rvv::{
     AxisMlpWeights, BaselineKernel, TabPfnAttentionAxis, TabPfnAttentionShape, VectorKernel,
-    dequantize_token_row, gelu_inplace_f32, gqa_causal_attention_f32, layernorm_f32, swiglu_f32,
-    tabpfn_dual_axis_attention_f32, tokenize_continuous_features_f32,
-    ttm_time_channel_mix_scratch_len, ttm_time_channel_mix_with_scratch_f32, vec_dot_bf16,
-    vec_dot_f16, vec_dot_i2_s, vec_dot_iq4_nl, vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0,
-    vec_dot_q4_1, vec_dot_q5_0, vec_dot_q5_1, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
+    dequantize_token_row, gelu_inplace_f32, gqa_causal_attention_f32, layernorm_f32,
+    matmul_f32_rows_parallel, matmul_quant_parallel, swiglu_f32, tabpfn_dual_axis_attention_f32,
+    tokenize_continuous_features_f32, ttm_time_channel_mix_scratch_len,
+    ttm_time_channel_mix_with_scratch_f32, vec_dot_bf16, vec_dot_f16, vec_dot_i2_s, vec_dot_iq4_nl,
+    vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1, vec_dot_q5_0, vec_dot_q5_1,
+    vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
 };
 
 #[cfg(not(feature = "with-kernels"))]
@@ -78,6 +79,20 @@ pub(crate) fn apply_rope_inplace(
     }
 }
 
+/// Computes vector dot product over two equal-length slices (`RVV` accelerated with `with-kernels`).
+#[inline]
+#[must_use]
+pub(crate) fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(feature = "with-kernels")]
+    {
+        BaselineKernel::new().dot_product_f32(a, b)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+    }
+}
+
 /// Dispatches matrix-vector multiplication `out = weights * input` across all supported formats.
 pub(crate) fn matvec_any(
     out: &mut [f32],
@@ -129,6 +144,191 @@ pub(crate) fn matvec_any(
                 other,
             )),
         }
+    }
+}
+
+fn decode_f32_weights_checked(
+    weights: &TensorView<'_>,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>, K3Error> {
+    let expected_elems = rows
+        .checked_mul(cols)
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: weights.name().to_owned(),
+            offset: weights.offset(),
+            byte_len: weights.byte_len(),
+            buffer_len: weights.as_bytes().len(),
+            reason: "F32 matmul dimension overflowed usize".to_owned(),
+        })?;
+    if weights.num_elements() != expected_elems {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: weights.name().to_owned(),
+            offset: weights.offset(),
+            byte_len: weights.byte_len(),
+            buffer_len: weights.as_bytes().len(),
+            reason: format!(
+                "F32 tensor elements {} != out({rows}) * in({cols})",
+                weights.num_elements()
+            ),
+        });
+    }
+    let raw = weights.as_bytes();
+    let required_bytes = expected_elems * size_of::<f32>();
+    if raw.len() < required_bytes {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: weights.name().to_owned(),
+            offset: weights.offset(),
+            byte_len: weights.byte_len(),
+            buffer_len: raw.len(),
+            reason: format!(
+                "F32 buffer length {} < required {required_bytes}",
+                raw.len()
+            ),
+        });
+    }
+    let mut decoded = Vec::with_capacity(expected_elems);
+    for (idx, chunk) in raw[..required_bytes]
+        .chunks_exact(size_of::<f32>())
+        .enumerate()
+    {
+        let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !val.is_finite() {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: weights.name().to_owned(),
+                offset: weights.offset() + idx * size_of::<f32>(),
+                byte_len: size_of::<f32>(),
+                buffer_len: raw.len(),
+                reason: format!("non-finite F32 weight value {val} at element {idx}"),
+            });
+        }
+        decoded.push(val);
+    }
+    Ok(decoded)
+}
+
+fn matmul_f32_rows(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    seq_len: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<(), K3Error> {
+    let decoded = decode_f32_weights_checked(weights, rows, cols)?;
+    #[cfg(feature = "with-kernels")]
+    {
+        matmul_f32_rows_parallel(out, &decoded, inputs, seq_len, rows, cols)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        #[cfg(not(miri))]
+        if rows.saturating_mul(cols) >= 1024 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            out.par_chunks_exact_mut(rows)
+                .zip(inputs.par_chunks_exact(cols))
+                .for_each(|(dst_row, src_row)| {
+                    for (r, dst) in dst_row.iter_mut().enumerate() {
+                        *dst = dot_product_f32(&decoded[r * cols..(r + 1) * cols], src_row);
+                    }
+                });
+            return Ok(());
+        }
+        for t in 0..seq_len {
+            let dst_row = &mut out[t * rows..(t + 1) * rows];
+            let src_row = &inputs[t * cols..(t + 1) * cols];
+            for (r, dst) in dst_row.iter_mut().enumerate() {
+                *dst = dot_product_f32(&decoded[r * cols..(r + 1) * cols], src_row);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Dispatches batched sequence matrix multiplication `out[seq_len, rows] = inputs[seq_len, cols] * W^T`.
+pub(crate) fn matmul_any(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    seq_len: usize,
+) -> Result<(), K3Error> {
+    if seq_len == 0
+        || out.is_empty()
+        || inputs.is_empty()
+        || out.len() % seq_len != 0
+        || inputs.len() % seq_len != 0
+    {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: weights.name().to_owned(),
+            offset: weights.offset(),
+            byte_len: weights.byte_len(),
+            buffer_len: weights.as_bytes().len(),
+            reason: format!(
+                "invalid batched matmul shapes: seq_len={seq_len}, out={}, in={}",
+                out.len(),
+                inputs.len()
+            ),
+        });
+    }
+    if seq_len == 1 {
+        return matvec_any(out, weights, inputs);
+    }
+    let rows = out.len() / seq_len;
+    let cols = inputs.len() / seq_len;
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: weights.name().to_owned(),
+            offset: weights.offset(),
+            byte_len: weights.byte_len(),
+            buffer_len: weights.as_bytes().len(),
+            reason: "batched matmul dimension overflow".to_owned(),
+        })?;
+    if weights.num_elements() != expected {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: weights.name().to_owned(),
+            offset: weights.offset(),
+            byte_len: weights.byte_len(),
+            buffer_len: weights.as_bytes().len(),
+            reason: format!(
+                "tensor elements {} != out({rows}) * in({cols})",
+                weights.num_elements()
+            ),
+        });
+    }
+    if weights.quant() == QuantType::F32 {
+        return matmul_f32_rows(out, weights, inputs, seq_len, rows, cols);
+    }
+
+    #[cfg(feature = "with-kernels")]
+    {
+        if !is_supported_quant(weights.quant()) {
+            return Err(K3Error::unsupported_tensor_quant(
+                "machine",
+                weights.name(),
+                weights.quant(),
+            ));
+        }
+        matmul_quant_parallel(out, weights, inputs, seq_len)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        #[cfg(not(miri))]
+        if seq_len >= 4 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            return out
+                .par_chunks_exact_mut(rows)
+                .zip(inputs.par_chunks_exact(cols))
+                .try_for_each(|(dst_row, src_row)| matvec_any(dst_row, weights, src_row));
+        }
+        for t in 0..seq_len {
+            matvec_any(
+                &mut out[t * rows..(t + 1) * rows],
+                weights,
+                &inputs[t * cols..(t + 1) * cols],
+            )?;
+        }
+        Ok(())
     }
 }
 
