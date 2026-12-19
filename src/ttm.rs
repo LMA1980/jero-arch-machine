@@ -100,6 +100,22 @@ pub struct TtmRecipe {
     pub channel_hidden_dim: usize,
     /// `LayerNorm` epsilon (`1e-5` default).
     pub norm_eps: f32,
+    /// Number of adaptive patching encoder levels (`> 0` selects upstream `TTM-R2` execution).
+    pub adaptive_patching_levels: usize,
+    /// Encoder hidden width per patch for adaptive `TTM-R2` checkpoints (`0` for single-level).
+    pub d_model: usize,
+    /// MLP hidden expansion factor (`fc1` width = `dim * expansion_factor`).
+    pub expansion_factor: usize,
+    /// Decoder hidden width per patch for adaptive `TTM-R2` checkpoints.
+    pub decoder_d_model: usize,
+    /// Number of decoder mixer layers for adaptive `TTM-R2` checkpoints.
+    pub decoder_num_layers: usize,
+    /// Whether `TinyTimeMixerGatedAttention` (`linear + softmax`) is applied after each MLP.
+    pub gated_attn: bool,
+    /// Whether `decoder.adapter` and `decoder.decoder_block.mixers.*` are executed before head.
+    pub use_decoder: bool,
+    /// Whether per-channel zero-mean/unit-std normalization (`scaling="std"`) wraps inference.
+    pub use_std_scaling: bool,
 }
 
 impl Default for TtmRecipe {
@@ -121,7 +137,39 @@ impl TtmRecipe {
             time_hidden_dim: 16,
             channel_hidden_dim: 8,
             norm_eps: 1e-5,
+            adaptive_patching_levels: 0,
+            d_model: 0,
+            expansion_factor: 2,
+            decoder_d_model: 0,
+            decoder_num_layers: 0,
+            gated_attn: false,
+            use_decoder: false,
+            use_std_scaling: false,
         }
+    }
+
+    /// Returns `true` when configured for upstream adaptive multi-level `TTM-R2` checkpoints.
+    #[must_use]
+    pub const fn is_adaptive_r2(&self) -> bool {
+        self.adaptive_patching_levels > 0
+    }
+
+    /// Hydrates a [`TtmRecipe`] from a `HuggingFace` `config.json` string (sidecar config for
+    /// `SafeTensors` checkpoints whose `__metadata__` lacks `ttm.*` keys).
+    #[must_use]
+    pub fn from_config_json(config_json: &str) -> Self {
+        let mut recipe = Self::new();
+        crate::ttm_r2::apply_config_json(&mut recipe, config_json);
+        recipe
+    }
+
+    /// Hydrates a [`TtmRecipe`] from a parsed [`SafeTensorsFile`] and an explicit sidecar
+    /// `HuggingFace` `config.json` string.
+    #[must_use]
+    pub fn from_safetensors_with_config(st: &SafeTensorsFile<'_>, config_json: &str) -> Self {
+        let mut recipe = Self::from_safetensors(st);
+        crate::ttm_r2::apply_config_json(&mut recipe, config_json);
+        recipe
     }
 
     /// Returns the number of temporal patches (`context_length / patch_length`).
@@ -137,6 +185,10 @@ impl TtmRecipe {
     #[must_use]
     pub fn from_metadata(metadata: &ModelMetadata) -> Self {
         let mut recipe = Self::new();
+        if crate::ttm_r2::is_r2_metadata(metadata) {
+            crate::ttm_r2::hydrate_r2_from_metadata(&mut recipe, metadata);
+            return recipe;
+        }
         if metadata.context_length() > 0 {
             recipe.context_length = metadata.context_length();
         }
@@ -578,6 +630,18 @@ impl ArchRecipe for TtmRecipe {
         metadata: &ModelMetadata,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
+        if self.is_adaptive_r2() || crate::ttm_r2::is_r2_weights(weights) {
+            validate_quant_and_arch(self, metadata, weights)?;
+            if weights.tensor_count() > 0 {
+                let effective = if self.is_adaptive_r2() {
+                    *self
+                } else {
+                    Self::from_metadata(metadata)
+                };
+                crate::ttm_r2::validate_r2_weights(&effective, weights)?;
+            }
+            return Ok(());
+        }
         let _ = self.validate_geometry()?;
         validate_quant_and_arch(self, metadata, weights)?;
         if weights.tensor_count() > 0 {
@@ -586,11 +650,43 @@ impl ArchRecipe for TtmRecipe {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches adaptive TTM-R2 checkpoints and single-level TTM mixer layers"
+    )]
     fn forward_classify(
         &self,
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
+        if self.is_adaptive_r2() || crate::ttm_r2::is_r2_weights(weights) {
+            let features = ctx.feature_input().ok_or_else(|| {
+                bounds_err(
+                    "feature_input",
+                    self.context_length.saturating_mul(self.num_channels.max(1)),
+                    0,
+                    "ttm requires ExecutionContext::feature_input continuous telemetry matrix"
+                        .to_owned(),
+                )
+            })?;
+            let (num_rows, num_cols) = ctx.feature_dims().ok_or_else(|| {
+                bounds_err(
+                    "feature_input",
+                    1,
+                    0,
+                    "ttm requires ExecutionContext::feature_dims".to_owned(),
+                )
+            })?;
+            let features = features.to_vec();
+            return crate::ttm_r2::forward_r2(
+                self,
+                weights,
+                &features,
+                num_rows,
+                num_cols,
+                ctx.logits_mut(),
+            );
+        }
         let n_patches = self.validate_geometry()?;
         let features = ctx.feature_input().ok_or_else(|| {
             bounds_err(

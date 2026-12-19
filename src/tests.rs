@@ -725,6 +725,7 @@ fn test_ttm_recipe_telemetry_forecast_and_safetensors_parity() {
         time_hidden_dim: 8,
         channel_hidden_dim: 6,
         norm_eps: 1e-5,
+        ..TtmRecipe::new()
     };
     assert_eq!(recipe.architecture_id(), "ttm");
     assert!(!recipe.requires_kv_cache());
@@ -815,6 +816,7 @@ fn test_ttm_zero_shot_forecast_parity_and_fail_closed() {
         time_hidden_dim: 6,
         channel_hidden_dim: 4,
         norm_eps: 1e-5,
+        ..TtmRecipe::new()
     };
     let tensor_data = make_ttm_tensors(&recipe);
     let tensor_refs: Vec<(&str, &[usize], Vec<f32>)> = tensor_data
@@ -1930,4 +1932,232 @@ fn test_wave2_tabpfn_batched_f16_parity() {
     for (a, b) in logits_f32.iter().zip(logits_f16.iter()) {
         assert!((a - b).abs() < 2e-2, "f32={a} f16={b}");
     }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "synthesizes a full multi-level TTM-R2 SafeTensors fixture and checks hydration/forward parity"
+)]
+fn test_ttm_r2_adaptive_multilevel_config_json_and_forward() {
+    let ctx_len = 16_usize;
+    let patch_len = 4_usize;
+    let n_patches = ctx_len / patch_len; // 4
+    let d_model = 24_usize; // divisible by 2^(levels-1)=2 and d_model/2=12 > 4
+    let levels = 2_usize; // factors: 2 (p=8, d=12), 1 (p=4, d=24)
+    let num_layers = 1_usize;
+    let expansion = 2_usize;
+    let dec_d = 12_usize;
+    let dec_layers = 1_usize;
+    let pred_len = 6_usize;
+
+    let mut owned: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let push = |owned: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+                name: String,
+                shape: Vec<usize>,
+                scale: f32,
+                bias: f32| {
+        let len: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..len)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "small synthetic fixture index")]
+                let x = ((i % 13) as f32 - 6.0) * scale + bias;
+                x
+            })
+            .collect();
+        owned.push((name, shape, vals));
+    };
+
+    let push_mixer = |owned: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+                      prefix: &str,
+                      p: usize,
+                      d: usize| {
+        let mut add = |suffix: &str, shape: Vec<usize>, scale: f32, bias: f32| {
+            let len: usize = shape.iter().product();
+            let vals: Vec<f32> = (0..len)
+                .map(|i| {
+                    #[expect(clippy::cast_precision_loss, reason = "small synthetic fixture index")]
+                    let x = ((i % 11) as f32 - 5.0) * scale + bias;
+                    x
+                })
+                .collect();
+            owned.push((format!("{prefix}.{suffix}"), shape, vals));
+        };
+        for (block, norm_dim, mix_dim) in [("patch_mixer", d, p), ("feature_mixer", d, d)] {
+            add(
+                &format!("{block}.norm.norm.weight"),
+                vec![norm_dim],
+                0.0,
+                1.0,
+            );
+            add(&format!("{block}.norm.norm.bias"), vec![norm_dim], 0.0, 0.0);
+            add(
+                &format!("{block}.mlp.fc1.weight"),
+                vec![mix_dim * expansion, mix_dim],
+                0.03,
+                0.0,
+            );
+            add(
+                &format!("{block}.mlp.fc1.bias"),
+                vec![mix_dim * expansion],
+                0.01,
+                0.0,
+            );
+            add(
+                &format!("{block}.mlp.fc2.weight"),
+                vec![mix_dim, mix_dim * expansion],
+                0.03,
+                0.0,
+            );
+            add(&format!("{block}.mlp.fc2.bias"), vec![mix_dim], 0.01, 0.0);
+            add(
+                &format!("{block}.gating_block.attn_layer.weight"),
+                vec![mix_dim, mix_dim],
+                0.02,
+                0.0,
+            );
+            add(
+                &format!("{block}.gating_block.attn_layer.bias"),
+                vec![mix_dim],
+                0.01,
+                0.0,
+            );
+        }
+    };
+
+    push(
+        &mut owned,
+        "backbone.encoder.patcher.weight".to_owned(),
+        vec![d_model, patch_len],
+        0.04,
+        0.0,
+    );
+    push(
+        &mut owned,
+        "backbone.encoder.patcher.bias".to_owned(),
+        vec![d_model],
+        0.01,
+        0.0,
+    );
+    for lvl in 0..levels {
+        let factor = 1_usize << (levels - 1 - lvl);
+        let p = n_patches * factor;
+        let d = d_model / factor;
+        for l in 0..num_layers {
+            let prefix =
+                format!("backbone.encoder.mlp_mixer_encoder.mixers.{lvl}.mixer_layers.{l}");
+            push_mixer(&mut owned, &prefix, p, d);
+        }
+    }
+    push(
+        &mut owned,
+        "decoder.adapter.weight".to_owned(),
+        vec![dec_d, d_model],
+        0.04,
+        0.0,
+    );
+    push(
+        &mut owned,
+        "decoder.adapter.bias".to_owned(),
+        vec![dec_d],
+        0.01,
+        0.0,
+    );
+    for l in 0..dec_layers {
+        let prefix = format!("decoder.decoder_block.mixers.{l}");
+        push_mixer(&mut owned, &prefix, n_patches, dec_d);
+    }
+    push(
+        &mut owned,
+        "head.base_forecast_block.weight".to_owned(),
+        vec![pred_len, n_patches * dec_d],
+        0.03,
+        0.0,
+    );
+    push(
+        &mut owned,
+        "head.base_forecast_block.bias".to_owned(),
+        vec![pred_len],
+        0.01,
+        0.0,
+    );
+
+    let refs: Vec<(&str, &[usize], Vec<f32>)> = owned
+        .iter()
+        .map(|(n, s, v)| (n.as_str(), s.as_slice(), v.clone()))
+        .collect();
+    // Exact upstream SafeTensors header: ONLY {"format": "pt"}.
+    let st_bytes = build_safetensors_f32(&[("format", "pt")], &refs);
+    let st = SafeTensorsFile::from_bytes(&st_bytes).expect("parse TTM-R2 safetensors");
+
+    let cfg_json = r#"{
+        "adaptive_patching_levels": 2,
+        "context_length": 16,
+        "d_model": 24,
+        "decoder_d_model": 12,
+        "decoder_num_layers": 1,
+        "expansion_factor": 2,
+        "gated_attn": true,
+        "model_type": "tinytimemixer",
+        "norm_eps": 1e-05,
+        "num_input_channels": 1,
+        "num_layers": 1,
+        "num_patches": 4,
+        "patch_length": 4,
+        "prediction_length": 6,
+        "scaling": "std",
+        "use_decoder": true
+    }"#;
+
+    let recipe_auto = TtmRecipe::from_safetensors(&st);
+    let recipe_cfg = TtmRecipe::from_safetensors_with_config(&st, cfg_json);
+    assert!(recipe_auto.is_adaptive_r2());
+    assert_eq!(recipe_auto, recipe_cfg);
+    assert_eq!(recipe_cfg.adaptive_patching_levels, 2);
+    assert_eq!(recipe_cfg.decoder_d_model, 12);
+    assert_eq!(recipe_cfg.forecast_length, 6);
+    assert!(recipe_cfg.gated_attn);
+    assert!(recipe_cfg.use_decoder);
+    assert!(recipe_cfg.use_std_scaling);
+
+    recipe_cfg
+        .validate_model(st.metadata(), &st)
+        .expect("validate TTM-R2 model");
+
+    // 2 telemetry channels in common_channel mode -> output [pred_len, 2].
+    let num_cols = 2_usize;
+    let series: Vec<f32> = (0..ctx_len * num_cols)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "small synthetic series index")]
+            let x = 10.0 + (i as f32) * 0.25;
+            x
+        })
+        .collect();
+    let mut out1 = vec![0.0_f32; pred_len * num_cols];
+    let mut out2 = vec![0.0_f32; pred_len * num_cols];
+    let mut kv = [];
+    {
+        let mut ctx1 =
+            ExecutionContext::new_feature_input(&series, ctx_len, num_cols, 64, &mut out1, &mut kv)
+                .unwrap();
+        recipe_cfg
+            .forward_classify(&mut ctx1, &st)
+            .expect("TTM-R2 forward pass 1");
+        assert!(recipe_cfg.decode_step(&mut ctx1, &st).is_err());
+    }
+    {
+        let mut ctx2 =
+            ExecutionContext::new_feature_input(&series, ctx_len, num_cols, 64, &mut out2, &mut kv)
+                .unwrap();
+        recipe_auto
+            .forward_classify(&mut ctx2, &st)
+            .expect("TTM-R2 forward pass 2");
+    }
+
+    assert!(out1.iter().all(|v| v.is_finite()));
+    assert!(
+        out1.iter().any(|v| v.abs() > 1.0),
+        "std unscaling should restore magnitude ~10+"
+    );
+    assert_f32_slice_parity(&out1, &out2, "ttm_r2_auto_vs_config_json");
 }

@@ -17,6 +17,7 @@ mod ft_transformer;
 mod kernels_compat;
 mod tabpfn;
 mod ttm;
+mod ttm_r2;
 
 #[cfg(test)]
 mod tests;
