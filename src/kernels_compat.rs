@@ -4,9 +4,11 @@ use jero_core::{K3Error, QuantType, TensorView};
 
 #[cfg(feature = "with-kernels")]
 pub(crate) use jero_kernels_rvv::{
-    AxisMlpWeights, BaselineKernel, TabPfnAttentionAxis, TabPfnAttentionShape, VectorKernel,
-    dequantize_token_row, gelu_inplace_f32, gqa_causal_attention_f32, layernorm_f32,
-    matmul_f32_rows_parallel, matmul_quant_parallel, swiglu_f32, tabpfn_dual_axis_attention_f32,
+    AxisMlpWeights, BaselineKernel, BiquadState, TabPfnAttentionAxis, TabPfnAttentionShape,
+    VectorKernel, bandpass_biquad_coeffs, biquad_filterbank_f32, dequantize_token_row,
+    edge_softmax_gat_f32, gelu_inplace_f32, gqa_causal_attention_f32, layernorm_f32,
+    matmul_f32_rows_parallel, matmul_quant_parallel, notch_biquad_coeffs, spectral_mul_1d_f32,
+    spectral_mul_2d_f32, spmm_csr_f32, stft_hann_f32, swiglu_f32, tabpfn_dual_axis_attention_f32,
     tokenize_continuous_features_f32, ttm_time_channel_mix_scratch_len,
     ttm_time_channel_mix_with_scratch_f32, vec_dot_bf16, vec_dot_f16, vec_dot_i2_s, vec_dot_iq4_nl,
     vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1, vec_dot_q5_0, vec_dot_q5_1,
@@ -1081,6 +1083,498 @@ pub(crate) fn swiglu_f32(out: &mut [f32], gate: &[f32], up: &[f32]) -> Result<()
             g / (1.0_f32 + (-g).exp())
         };
         *dst = silu * u;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "with-kernels"))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BiquadCoeffs {
+    pub(crate) b0: f64,
+    pub(crate) b1: f64,
+    pub(crate) b2: f64,
+    pub(crate) a1: f64,
+    pub(crate) a2: f64,
+}
+
+#[cfg(not(feature = "with-kernels"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct BiquadState {
+    pub(crate) z1: f64,
+    pub(crate) z2: f64,
+}
+
+#[cfg(not(feature = "with-kernels"))]
+pub(crate) fn notch_biquad_coeffs(
+    sample_rate_hz: f64,
+    notch_hz: f64,
+    q: f64,
+) -> Result<BiquadCoeffs, K3Error> {
+    if !sample_rate_hz.is_finite()
+        || !notch_hz.is_finite()
+        || !q.is_finite()
+        || sample_rate_hz <= 0.0
+        || notch_hz <= 0.0
+        || notch_hz >= 0.5 * sample_rate_hz
+        || q <= 0.0
+    {
+        return Err(bounds_err(
+            "notch_params",
+            0,
+            0,
+            "invalid notch filter parameters".to_owned(),
+        ));
+    }
+    let w0 = 2.0 * core::f64::consts::PI * notch_hz / sample_rate_hz;
+    let alpha = w0.sin() / (2.0 * q);
+    let cos_w0 = w0.cos();
+    let a0 = 1.0 + alpha;
+    Ok(BiquadCoeffs {
+        b0: 1.0 / a0,
+        b1: (-2.0 * cos_w0) / a0,
+        b2: 1.0 / a0,
+        a1: (-2.0 * cos_w0) / a0,
+        a2: (1.0 - alpha) / a0,
+    })
+}
+
+#[cfg(not(feature = "with-kernels"))]
+pub(crate) fn bandpass_biquad_coeffs(
+    sample_rate_hz: f64,
+    center_hz: f64,
+    q: f64,
+) -> Result<BiquadCoeffs, K3Error> {
+    if !sample_rate_hz.is_finite()
+        || !center_hz.is_finite()
+        || !q.is_finite()
+        || sample_rate_hz <= 0.0
+        || center_hz <= 0.0
+        || center_hz >= 0.5 * sample_rate_hz
+        || q <= 0.0
+    {
+        return Err(bounds_err(
+            "bandpass_params",
+            0,
+            0,
+            "invalid bandpass filter parameters".to_owned(),
+        ));
+    }
+    let w0 = 2.0 * core::f64::consts::PI * center_hz / sample_rate_hz;
+    let alpha = w0.sin() / (2.0 * q);
+    let cos_w0 = w0.cos();
+    let a0 = 1.0 + alpha;
+    Ok(BiquadCoeffs {
+        b0: alpha / a0,
+        b1: 0.0,
+        b2: -alpha / a0,
+        a1: (-2.0 * cos_w0) / a0,
+        a2: (1.0 - alpha) / a0,
+    })
+}
+
+#[cfg(not(feature = "with-kernels"))]
+pub(crate) fn biquad_filterbank_f32(
+    out: &mut [f32],
+    input: &[f32],
+    sections: &[BiquadCoeffs],
+    states: &mut [BiquadState],
+    n_leads: usize,
+    n_samples: usize,
+) -> Result<(), K3Error> {
+    let total = checked_mul("fb_total", n_leads, n_samples)?;
+    let state_len = checked_mul("fb_states", n_leads, sections.len())?;
+    if n_leads == 0
+        || n_samples == 0
+        || sections.is_empty()
+        || input.len() != total
+        || out.len() != total
+        || states.len() != state_len
+    {
+        return Err(bounds_err(
+            "biquad_filterbank",
+            total,
+            out.len(),
+            "invalid biquad filterbank dimensions".to_owned(),
+        ));
+    }
+    validate_finite_slice("fb_input", input)?;
+    for lead in 0..n_leads {
+        let off = lead * n_samples;
+        let st_off = lead * sections.len();
+        for s in 0..n_samples {
+            let mut x = f64::from(input[off + s]);
+            for (sec_idx, c) in sections.iter().enumerate() {
+                let st = &mut states[st_off + sec_idx];
+                let y = c.b0 * x + st.z1;
+                st.z1 = c.b1 * x - c.a1 * y + st.z2;
+                st.z2 = c.b2 * x - c.a2 * y;
+                x = y;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "filtered biosignal sample converts to f32"
+            )]
+            let out_val = x as f32;
+            out[off + s] = out_val;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "with-kernels"))]
+pub(crate) fn spmm_csr_f32(
+    out: &mut [f32],
+    row_ptr: &[u32],
+    col_idx: &[u32],
+    values: &[f32],
+    features: &[f32],
+    n_nodes: usize,
+    feat_dim: usize,
+) -> Result<(), K3Error> {
+    if n_nodes == 0 || feat_dim == 0 || row_ptr.len() != n_nodes + 1 {
+        return Err(bounds_err(
+            "spmm_csr",
+            n_nodes + 1,
+            row_ptr.len(),
+            "invalid CSR graph dimensions".to_owned(),
+        ));
+    }
+    if row_ptr[0] != 0
+        || (row_ptr[n_nodes] as usize) != col_idx.len()
+        || values.len() != col_idx.len()
+    {
+        return Err(bounds_err(
+            "spmm_csr",
+            col_idx.len(),
+            values.len(),
+            "CSR row_ptr/values mismatch".to_owned(),
+        ));
+    }
+    let total = checked_mul("spmm_total", n_nodes, feat_dim)?;
+    if features.len() != total || out.len() != total {
+        return Err(bounds_err(
+            "spmm_csr",
+            total,
+            out.len(),
+            "SpMM buffer length mismatch".to_owned(),
+        ));
+    }
+    validate_finite_slice("spmm_values", values)?;
+    validate_finite_slice("spmm_features", features)?;
+    let mut prev = 0_u32;
+    for &p in row_ptr {
+        if p < prev {
+            return Err(bounds_err(
+                "csr_monotonic",
+                prev as usize,
+                p as usize,
+                "CSR row_ptr must be monotonically non-decreasing".to_owned(),
+            ));
+        }
+        prev = p;
+    }
+    let max_col = u32::try_from(n_nodes).unwrap_or(u32::MAX);
+    for &c in col_idx {
+        if c >= max_col {
+            return Err(bounds_err(
+                "csr_col_idx",
+                n_nodes,
+                c as usize,
+                format!("CSR col_idx {c} out of bounds for n_nodes={n_nodes}"),
+            ));
+        }
+    }
+    out.fill(0.0_f32);
+    for r in 0..n_nodes {
+        let start = row_ptr[r] as usize;
+        let end = row_ptr[r + 1] as usize;
+        let out_row = &mut out[r * feat_dim..(r + 1) * feat_dim];
+        for e in start..end {
+            let c = col_idx[e] as usize;
+            let w = values[e];
+            let feat_row = &features[c * feat_dim..(c + 1) * feat_dim];
+            for d in 0..feat_dim {
+                out_row[d] += w * feat_row[d];
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "with-kernels"))]
+pub(crate) fn edge_softmax_gat_f32(
+    out_weights: &mut [f32],
+    edge_logits: &[f32],
+    row_ptr: &[u32],
+    n_nodes: usize,
+    leaky_relu_slope: f32,
+) -> Result<(), K3Error> {
+    let nnz = edge_logits.len();
+    if n_nodes == 0
+        || row_ptr.len() != n_nodes + 1
+        || out_weights.len() != nnz
+        || row_ptr[0] != 0
+        || (row_ptr[n_nodes] as usize) != nnz
+        || !leaky_relu_slope.is_finite()
+    {
+        return Err(bounds_err(
+            "gat_edge_softmax",
+            nnz,
+            out_weights.len(),
+            "invalid GAT edge softmax arguments".to_owned(),
+        ));
+    }
+    validate_finite_slice("gat_edge_logits", edge_logits)?;
+    for r in 0..n_nodes {
+        let start = row_ptr[r] as usize;
+        let end = row_ptr[r + 1] as usize;
+        if end < start {
+            return Err(bounds_err(
+                "gat_row_ptr",
+                start,
+                end,
+                "CSR row_ptr must be monotonic".to_owned(),
+            ));
+        }
+        if start == end {
+            continue;
+        }
+        let mut max_v = f32::NEG_INFINITY;
+        for e in start..end {
+            let raw = edge_logits[e];
+            let act = if raw >= 0.0 {
+                raw
+            } else {
+                raw * leaky_relu_slope
+            };
+            out_weights[e] = act;
+            if act > max_v {
+                max_v = act;
+            }
+        }
+        let mut sum = 0.0_f32;
+        for w in &mut out_weights[start..end] {
+            let ex = (*w - max_v).exp();
+            *w = ex;
+            sum += ex;
+        }
+        let inv = 1.0_f32 / sum;
+        for w in &mut out_weights[start..end] {
+            *w *= inv;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "with-kernels"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches jero-kernels-rvv spectral_mul_1d_f32 signature"
+)]
+pub(crate) fn spectral_mul_1d_f32(
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+    in_re: &[f32],
+    in_im: &[f32],
+    w_re: &[f32],
+    w_im: &[f32],
+    in_ch: usize,
+    out_ch: usize,
+    n_modes_in: usize,
+    n_modes_out: usize,
+    n_modes: usize,
+) -> Result<(), K3Error> {
+    if in_ch == 0
+        || out_ch == 0
+        || n_modes_in == 0
+        || n_modes_out == 0
+        || n_modes > n_modes_in.min(n_modes_out)
+    {
+        return Err(bounds_err(
+            "spectral_mul_1d",
+            n_modes_in.min(n_modes_out),
+            n_modes,
+            "invalid 1D spectral contraction dimensions".to_owned(),
+        ));
+    }
+    let in_len = checked_mul("fno1d_in", in_ch, n_modes_in)?;
+    let out_len = checked_mul("fno1d_out", out_ch, n_modes_out)?;
+    let w_len = checked_mul("fno1d_w", checked_mul("fno1d_ch", out_ch, in_ch)?, n_modes)?;
+    if in_re.len() != in_len
+        || in_im.len() != in_len
+        || out_re.len() != out_len
+        || out_im.len() != out_len
+        || w_re.len() != w_len
+        || w_im.len() != w_len
+    {
+        return Err(bounds_err(
+            "spectral_mul_1d",
+            out_len,
+            out_re.len(),
+            "1D spectral buffer mismatch".to_owned(),
+        ));
+    }
+    validate_finite_slice("fno1d_in_re", in_re)?;
+    validate_finite_slice("fno1d_in_im", in_im)?;
+    validate_finite_slice("fno1d_w_re", w_re)?;
+    validate_finite_slice("fno1d_w_im", w_im)?;
+    out_re.fill(0.0);
+    out_im.fill(0.0);
+    for oc in 0..out_ch {
+        for m in 0..n_modes {
+            let mut acc_re = 0.0_f32;
+            let mut acc_im = 0.0_f32;
+            for ic in 0..in_ch {
+                let x_idx = ic * n_modes_in + m;
+                let w_idx = (oc * in_ch + ic) * n_modes + m;
+                let xr = in_re[x_idx];
+                let xi = in_im[x_idx];
+                let wr = w_re[w_idx];
+                let wi = w_im[w_idx];
+                acc_re += xr * wr - xi * wi;
+                acc_im += xr * wi + xi * wr;
+            }
+            out_re[oc * n_modes_out + m] = acc_re;
+            out_im[oc * n_modes_out + m] = acc_im;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "with-kernels"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches jero-kernels-rvv spectral_mul_2d_f32 signature"
+)]
+pub(crate) fn spectral_mul_2d_f32(
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+    in_re: &[f32],
+    in_im: &[f32],
+    w_re: &[f32],
+    w_im: &[f32],
+    in_ch: usize,
+    out_ch: usize,
+    h: usize,
+    w: usize,
+    modes_h: usize,
+    modes_w: usize,
+) -> Result<(), K3Error> {
+    if in_ch == 0 || out_ch == 0 || h == 0 || w == 0 || modes_h > h || modes_w > w {
+        return Err(bounds_err(
+            "spectral_mul_2d",
+            h.max(w),
+            modes_h.max(modes_w),
+            "invalid 2D spectral contraction dimensions".to_owned(),
+        ));
+    }
+    let hw = checked_mul("fno2d_hw", h, w)?;
+    let mhw = checked_mul("fno2d_mhw", modes_h, modes_w)?;
+    let in_len = checked_mul("fno2d_in", in_ch, hw)?;
+    let out_len = checked_mul("fno2d_out", out_ch, hw)?;
+    let w_len = checked_mul("fno2d_w", checked_mul("fno2d_ch", out_ch, in_ch)?, mhw)?;
+    if in_re.len() != in_len
+        || in_im.len() != in_len
+        || out_re.len() != out_len
+        || out_im.len() != out_len
+        || w_re.len() != w_len
+        || w_im.len() != w_len
+    {
+        return Err(bounds_err(
+            "spectral_mul_2d",
+            out_len,
+            out_re.len(),
+            "2D spectral buffer mismatch".to_owned(),
+        ));
+    }
+    validate_finite_slice("fno2d_in_re", in_re)?;
+    validate_finite_slice("fno2d_in_im", in_im)?;
+    validate_finite_slice("fno2d_w_re", w_re)?;
+    validate_finite_slice("fno2d_w_im", w_im)?;
+    out_re.fill(0.0);
+    out_im.fill(0.0);
+    for oc in 0..out_ch {
+        for my in 0..modes_h {
+            for mx in 0..modes_w {
+                let mut acc_re = 0.0_f32;
+                let mut acc_im = 0.0_f32;
+                for ic in 0..in_ch {
+                    let x_idx = (ic * h + my) * w + mx;
+                    let w_idx = ((oc * in_ch + ic) * modes_h + my) * modes_w + mx;
+                    let xr = in_re[x_idx];
+                    let xi = in_im[x_idx];
+                    let wr = w_re[w_idx];
+                    let wi = w_im[w_idx];
+                    acc_re += xr * wr - xi * wi;
+                    acc_im += xr * wi + xi * wr;
+                }
+                let o_idx = (oc * h + my) * w + mx;
+                out_re[o_idx] = acc_re;
+                out_im[o_idx] = acc_im;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "with-kernels"))]
+pub(crate) fn stft_hann_f32(
+    spec_re: &mut [f32],
+    spec_im: &mut [f32],
+    signal: &[f32],
+    n_fft: usize,
+    hop_length: usize,
+    n_frames: usize,
+) -> Result<(), K3Error> {
+    if n_fft < 2
+        || !n_fft.is_power_of_two()
+        || hop_length == 0
+        || hop_length > n_fft
+        || n_frames == 0
+    {
+        return Err(bounds_err(
+            "stft_hann",
+            n_fft,
+            hop_length,
+            "invalid STFT parameters".to_owned(),
+        ));
+    }
+    let n_bins = n_fft / 2 + 1;
+    let out_len = checked_mul("stft_out", n_frames, n_bins)?;
+    let req_sig = (n_frames - 1)
+        .checked_mul(hop_length)
+        .and_then(|v| v.checked_add(n_fft))
+        .ok_or_else(|| bounds_err("stft_sig", 0, 0, "STFT signal length overflow".to_owned()))?;
+    if spec_re.len() != out_len || spec_im.len() != out_len || signal.len() < req_sig {
+        return Err(bounds_err(
+            "stft_hann",
+            out_len,
+            spec_re.len(),
+            "STFT buffer length mismatch".to_owned(),
+        ));
+    }
+    validate_finite_slice("stft_signal", signal)?;
+    #[expect(clippy::cast_precision_loss, reason = "n_fft fits in f32")]
+    let inv_n = 1.0_f32 / (n_fft as f32);
+    for frame in 0..n_frames {
+        let start = frame * hop_length;
+        for bin in 0..n_bins {
+            let mut re = 0.0_f32;
+            let mut im = 0.0_f32;
+            for n in 0..n_fft {
+                #[expect(clippy::cast_precision_loss, reason = "n and bin fit in f32")]
+                let win = 0.5_f32 * (1.0_f32 - (core::f32::consts::TAU * (n as f32) * inv_n).cos());
+                #[expect(clippy::cast_precision_loss, reason = "n and bin fit in f32")]
+                let angle = core::f32::consts::TAU * (bin as f32) * (n as f32) * inv_n;
+                let s = signal[start + n] * win;
+                let (sin_a, cos_a) = angle.sin_cos();
+                re += s * cos_a;
+                im -= s * sin_a;
+            }
+            let idx = frame * n_bins + bin;
+            spec_re[idx] = re;
+            spec_im[idx] = im;
+        }
     }
     Ok(())
 }

@@ -374,3 +374,39 @@ pub fn forward_with_soft_prompt(
     recipe.prefill_step(&mut ctx, weights)?;
     Ok(ctx.position())
 }
+
+/// Projects a graph-level readout latent vector emitted by `GnnMessagePassingRecipe` or
+/// `GraphormerRecipe` into Layer-0 LLM soft-prompt embeddings through `bridge`, enforcing exact
+/// target LLM hidden dimension bounds (`[bridge.num_soft_tokens * bridge.target_embedding_length]`).
+///
+/// # Errors
+/// Returns [`K3Error::CapabilityMismatch`] if `bridge` geometry is invalid or
+/// [`K3Error::TensorBoundsError`] if the readout vector, weights, or output buffer fail checks.
+pub fn project_graph_readout_to_soft_prompt(
+    bridge: &MmprojLatentBridge,
+    graph_readout: &[f32],
+    weights: &dyn ModelWeights,
+    out_embeds: &mut [f32],
+) -> Result<usize, K3Error> {
+    bridge.validate_geometry()?;
+    let expected_out = checked_mul(
+        "graph_soft_prompt",
+        bridge.num_soft_tokens,
+        bridge.target_embedding_length,
+    )?;
+    if out_embeds.len() != expected_out {
+        return Err(bounds_err(
+            "graph_soft_prompt",
+            expected_out,
+            out_embeds.len(),
+            format!(
+                "graph soft-prompt output length {} != num_soft_tokens({}) * target_embedding_length({})",
+                out_embeds.len(),
+                bridge.num_soft_tokens,
+                bridge.target_embedding_length
+            ),
+        ));
+    }
+    project_machine_latent_to_soft_prompt(bridge, graph_readout, weights, out_embeds)?;
+    Ok(bridge.num_soft_tokens)
+}
