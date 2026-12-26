@@ -43,6 +43,10 @@ pub(crate) fn checked_mul(name: &str, a: usize, b: usize) -> Result<usize, K3Err
 }
 
 pub(crate) fn validate_finite_slice(name: &str, data: &[f32]) -> Result<(), K3Error> {
+    #[cfg(feature = "with-kernels")]
+    if jero_kernels_rvv::is_f32_slice_finite_fast(data) {
+        return Ok(());
+    }
     for (idx, &val) in data.iter().enumerate() {
         if !val.is_finite() {
             return Err(K3Error::TensorBoundsError {
@@ -73,6 +77,16 @@ pub(crate) fn validate_raw_unquantized_finite(
                     raw.len() / size_of::<f32>(),
                     format!("F32 tensor '{name}' byte slice truncated"),
                 ));
+            }
+            #[cfg(all(feature = "with-kernels", target_endian = "little", not(miri)))]
+            if raw.as_ptr() as usize % align_of::<f32>() == 0 {
+                // SAFETY: Little-endian, aligned, and length verified above.
+                #[allow(clippy::cast_ptr_alignment)]
+                let slice =
+                    unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<f32>(), total) };
+                if jero_kernels_rvv::is_f32_slice_finite_fast(slice) {
+                    return Ok(());
+                }
             }
             for (idx, chunk) in raw[..req].chunks_exact(size_of::<f32>()).enumerate() {
                 let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -387,7 +401,7 @@ pub(crate) fn project_mat_seq(
             ));
         }
         #[cfg(not(miri))]
-        if seq_len >= 8 && rayon::current_num_threads() > 1 {
+        if seq_len.saturating_mul(out_dim) >= 65_536 && rayon::current_num_threads() > 1 {
             use rayon::prelude::*;
             out.par_chunks_exact_mut(out_dim).for_each(|row| {
                 for (dst, &bv) in row.iter_mut().zip(b.iter()) {
@@ -433,7 +447,7 @@ pub(crate) fn layernorm_seq(
         ));
     }
     #[cfg(not(miri))]
-    if seq_len >= 4 && rayon::current_num_threads() > 1 {
+    if seq_len.saturating_mul(dim) >= 65_536 && rayon::current_num_threads() > 1 {
         use rayon::prelude::*;
         return out
             .par_chunks_exact_mut(dim)
@@ -533,7 +547,9 @@ pub(crate) fn run_bidirectional_mha(
     };
     let mut out = vec![0.0_f32; seq_len * d_model];
     #[cfg(not(miri))]
-    if seq_len >= 4 && rayon::current_num_threads() > 1 {
+    if seq_len.saturating_mul(seq_len).saturating_mul(d_model) >= 131_072
+        && rayon::current_num_threads() > 1
+    {
         use rayon::prelude::*;
         out.par_chunks_exact_mut(d_model)
             .zip(q_seq.par_chunks_exact(d_model))

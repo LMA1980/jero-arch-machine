@@ -149,11 +149,40 @@ pub(crate) fn matvec_any(
     }
 }
 
-fn decode_f32_weights_checked(
-    weights: &TensorView<'_>,
+#[cfg(not(miri))]
+fn validated_f32_cache()
+-> &'static std::sync::RwLock<std::collections::HashSet<(usize, usize, u64)>> {
+    use std::collections::HashSet;
+    use std::sync::{OnceLock, RwLock};
+    static VALIDATED_F32: OnceLock<RwLock<HashSet<(usize, usize, u64)>>> = OnceLock::new();
+    VALIDATED_F32.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+#[cfg(not(miri))]
+fn f32_raw_cache_key(raw: &[u8]) -> (usize, usize, u64) {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (raw.len() as u64);
+    let step = (raw.len() / 256).max(1);
+    for idx in (0..raw.len()).step_by(step) {
+        hash ^= u64::from(raw[idx]);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let tail_start = raw.len().saturating_sub(64);
+    for &b in &raw[tail_start..] {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (raw.as_ptr() as usize, raw.len(), hash)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates F32 alignment, finiteness cache, and fallback decoding"
+)]
+fn decode_f32_weights_checked<'a>(
+    weights: &'a TensorView<'_>,
     rows: usize,
     cols: usize,
-) -> Result<Vec<f32>, K3Error> {
+) -> Result<std::borrow::Cow<'a, [f32]>, K3Error> {
     let expected_elems = rows
         .checked_mul(cols)
         .ok_or_else(|| K3Error::TensorBoundsError {
@@ -189,6 +218,57 @@ fn decode_f32_weights_checked(
             ),
         });
     }
+    #[cfg(all(target_endian = "little", not(miri)))]
+    if raw.as_ptr() as usize % align_of::<f32>() == 0 {
+        // SAFETY: Little-endian layout, `align_of::<f32>()` alignment, and byte length verified above.
+        #[allow(clippy::cast_ptr_alignment)]
+        let slice =
+            unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<f32>(), expected_elems) };
+        if required_bytes >= 1_024 {
+            let key = f32_raw_cache_key(&raw[..required_bytes]);
+            if validated_f32_cache().read().is_ok_and(|g| g.contains(&key)) {
+                return Ok(std::borrow::Cow::Borrowed(slice));
+            }
+            #[cfg(feature = "with-kernels")]
+            let finite_ok = jero_kernels_rvv::is_f32_slice_finite_fast(slice);
+            #[cfg(not(feature = "with-kernels"))]
+            let finite_ok = slice.iter().all(|v| v.is_finite());
+            if !finite_ok
+                && let Some((idx, &val)) = slice.iter().enumerate().find(|(_, v)| !v.is_finite())
+            {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: weights.name().to_owned(),
+                    offset: weights.offset() + idx * size_of::<f32>(),
+                    byte_len: size_of::<f32>(),
+                    buffer_len: raw.len(),
+                    reason: format!("non-finite F32 weight value {val} at element {idx}"),
+                });
+            }
+            if let Ok(mut g) = validated_f32_cache().write() {
+                if g.len() >= 2048 {
+                    g.clear();
+                }
+                g.insert(key);
+            }
+            return Ok(std::borrow::Cow::Borrowed(slice));
+        }
+        #[cfg(feature = "with-kernels")]
+        let finite_ok = jero_kernels_rvv::is_f32_slice_finite_fast(slice);
+        #[cfg(not(feature = "with-kernels"))]
+        let finite_ok = slice.iter().all(|v| v.is_finite());
+        if !finite_ok
+            && let Some((idx, &val)) = slice.iter().enumerate().find(|(_, v)| !v.is_finite())
+        {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: weights.name().to_owned(),
+                offset: weights.offset() + idx * size_of::<f32>(),
+                byte_len: size_of::<f32>(),
+                buffer_len: raw.len(),
+                reason: format!("non-finite F32 weight value {val} at element {idx}"),
+            });
+        }
+        return Ok(std::borrow::Cow::Borrowed(slice));
+    }
     let mut decoded = Vec::with_capacity(expected_elems);
     for (idx, chunk) in raw[..required_bytes]
         .chunks_exact(size_of::<f32>())
@@ -206,7 +286,7 @@ fn decode_f32_weights_checked(
         }
         decoded.push(val);
     }
-    Ok(decoded)
+    Ok(std::borrow::Cow::Owned(decoded))
 }
 
 fn matmul_f32_rows(
@@ -337,61 +417,18 @@ pub(crate) fn matmul_any(
 fn matvec_f32(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> Result<(), K3Error> {
     let rows = out.len();
     let cols = input.len();
-    let expected_elems = rows
-        .checked_mul(cols)
-        .ok_or_else(|| K3Error::TensorBoundsError {
-            tensor_name: weights.name().to_owned(),
-            offset: weights.offset(),
-            byte_len: weights.byte_len(),
-            buffer_len: weights.as_bytes().len(),
-            reason: "F32 matvec dimension overflowed usize".to_owned(),
-        })?;
-    if weights.num_elements() != expected_elems {
-        return Err(K3Error::TensorBoundsError {
-            tensor_name: weights.name().to_owned(),
-            offset: weights.offset(),
-            byte_len: weights.byte_len(),
-            buffer_len: weights.as_bytes().len(),
-            reason: format!(
-                "F32 tensor elements {} != out({rows}) * in({cols})",
-                weights.num_elements()
-            ),
-        });
-    }
-    let raw = weights.as_bytes();
-    let required_bytes = expected_elems * size_of::<f32>();
-    if raw.len() < required_bytes {
-        return Err(K3Error::TensorBoundsError {
-            tensor_name: weights.name().to_owned(),
-            offset: weights.offset(),
-            byte_len: weights.byte_len(),
-            buffer_len: raw.len(),
-            reason: format!(
-                "F32 buffer length {} < required {required_bytes}",
-                raw.len()
-            ),
-        });
-    }
-
+    let decoded = decode_f32_weights_checked(weights, rows, cols)?;
     #[cfg(feature = "with-kernels")]
-    let kernel = BaselineKernel::new();
-    let mut row_buf = vec![0.0_f32; cols];
-    for (r, out_slot) in out.iter_mut().enumerate() {
-        let base = r * cols * size_of::<f32>();
-        for (c, slot) in row_buf.iter_mut().enumerate() {
-            let off = base + c * size_of::<f32>();
-            *slot = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-        }
-        #[cfg(feature = "with-kernels")]
-        {
-            *out_slot = kernel.dot_product_f32(&row_buf, input);
-        }
-        #[cfg(not(feature = "with-kernels"))]
-        {
-            *out_slot = row_buf.iter().zip(input.iter()).map(|(&a, &b)| a * b).sum();
-        }
+    {
+        matmul_f32_rows_parallel(out, &decoded, input, 1, rows, cols)
     }
-    Ok(())
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        for (out_slot, w_row) in out.iter_mut().zip(decoded.chunks_exact(cols)) {
+            *out_slot = w_row.iter().zip(input.iter()).map(|(&a, &b)| a * b).sum();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(feature = "with-kernels"))]
